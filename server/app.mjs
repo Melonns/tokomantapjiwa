@@ -286,6 +286,14 @@ async function voucherFor(pool, code, ownerId, total, product = null) {
   }
   const discount = voucherDiscount(voucher, total);
   if (discount <= 0) return { error: 'Voucher tidak dapat digunakan untuk pesanan ini.' };
+  if (product?.allow_voucher === false) return { error: 'Voucher tidak berlaku untuk produk promo ini.' };
+  if (product?.admin !== true) {
+    const cost = Number(product?.admin_cost);
+    if (Number.isFinite(cost) && cost > 0) {
+      const minSafe = Math.ceil(cost / 0.993);
+      if (total - discount < minSafe) return { error: 'Voucher tidak dapat dipakai karena melebihi batas promo produk ini.' };
+    }
+  }
   return { voucher, discount };
 }
 async function redeemVoucher(pool, voucher, orderId, ownerId, discount) {
@@ -688,15 +696,20 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         if (req.headers.authorization) {
           try { ownerId = await authenticatedOwner(req, fetchImpl, env); } catch {}
         }
-        const { rows } = await pool.query(`SELECT p.id, p.name, p.game, p.price, p.customer_format AS "format", p.gangguan, s.category, s.price AS admin_cost,
+        const { rows } = await pool.query(`SELECT p.id, p.name, p.game, p.price, p.original_price AS "originalPrice", p.allow_voucher AS "allowVoucher", p.customer_format AS "format", p.gangguan, s.category, s.price AS admin_cost,
           EXISTS(SELECT 1 FROM admin_users a WHERE a.user_id = $1) AS admin FROM products p
           JOIN supplier_products s ON s.sku = p.id AND s.synced_at = (SELECT max(synced_at) FROM supplier_products)
           WHERE p.enabled = true AND s.category <> '' ORDER BY p.game, p.id`, [ownerId]);
         const userView = new URL(req.url, 'http://localhost').searchParams.get('harga') === 'user';
         return send(res, 200, {
-          products: rows.map(({ gangguan, admin, admin_cost, ...p }) => {
+          products: rows.map(({ gangguan, admin, admin_cost, originalPrice, allowVoucher, ...p }) => {
             const price = userView ? p.price : modalAdmin({ admin, admin_cost }, p.price)
-            return { ...p, id: String(p.id), price, category: String(p.category || ''), checkable: Boolean(checkableGame(p.game)), ...(gangguan === true ? { gangguan: true } : {}) }
+            return {
+              ...p, id: String(p.id), price, category: String(p.category || ''), checkable: Boolean(checkableGame(p.game)),
+              ...(Number.isSafeInteger(originalPrice) && originalPrice > price ? { originalPrice } : {}),
+              ...(allowVoucher === false ? { allowVoucher: false } : {}),
+              ...(gangguan === true ? { gangguan: true } : {}),
+            }
           }),
           checkoutAvailable: checkoutReady(env), checkAvailable: checkReady(env),
           ...(paymentProvider(env) === 'sumopod' ? { paymentProvider: 'sumopod' } : {})
@@ -789,17 +802,22 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         const { rows: catalogRows } = await pool.query(`SELECT sku, name, game, category, variant, price, synced_at FROM supplier_products WHERE ${supplierRowWhere}`);
         const catalog = catalogRows.map(row => ({ id: row.sku, name: row.name, game: row.game, category: row.category, variant: row.variant, price: Number(row.price) }));
         const syncedAt = catalogRows.length ? new Date(Math.max(...catalogRows.map(row => new Date(row.synced_at).getTime()))) : null;
-        const { rows } = await pool.query('SELECT id, name, game, price, enabled, price_mode FROM products');
+        const { rows } = await pool.query('SELECT id, name, game, price, enabled, price_mode, original_price, allow_voucher FROM products');
         const saved = new Map(rows.map(row => [row.id, row]));
         const q = (new URL(req.url, 'http://localhost').searchParams.get('q') || '').trim().toLowerCase();
         const match = (name, game, sku) => !q || name.toLowerCase().includes(q) || game.toLowerCase().includes(q) || sku.toLowerCase().includes(q);
-        const products = catalog.filter(item => match(item.name, item.game, item.id)).map(item => ({
-          sku: item.id, name: item.name, game: item.game, category: item.category, variant: item.variant, cost: item.price,
-          supported: Boolean(formatFor(item.game, item.category)),
-          price: saved.get(item.id)?.price ?? null,
-          enabled: saved.get(item.id)?.enabled ?? false,
-          priceMode: saved.get(item.id)?.price_mode === 'manual' ? 'manual' : 'auto',
-        }));
+        const products = catalog.filter(item => match(item.name, item.game, item.id)).map(item => {
+          const row = saved.get(item.id);
+          return {
+            sku: item.id, name: item.name, game: item.game, category: item.category, variant: item.variant, cost: item.price,
+            supported: Boolean(formatFor(item.game, item.category)),
+            price: row?.price ?? null,
+            ...(row?.original_price != null ? { originalPrice: row.original_price } : {}),
+            ...(row?.allow_voucher === false ? { allowVoucher: false } : {}),
+            enabled: row?.enabled ?? false,
+            priceMode: row?.price_mode === 'manual' ? 'manual' : 'auto',
+          };
+        });
         return send(res, 200, { products, catalogFetchedAt: syncedAt ? syncedAt.toISOString() : null, catalogStale: !syncedAt || Date.now() - syncedAt.getTime() > 10 * 60 * 1000 });
       }
       if (req.method === 'POST' && path === '/api/admin/supplier-products/sync') {
@@ -829,10 +847,13 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         if (!/^[A-Za-z0-9_-]{1,64}$/.test(sku)) throw error(404, 'Produk tidak ditemukan.');
         let body;
         try { body = await readJson(req); } catch (err) { throw err.status ? err : error(400, err.message); }
-        const { price, enabled, priceMode } = body ?? {};
+        const { price, enabled, priceMode, originalPrice, allowVoucher } = body ?? {};
         if (!Number.isSafeInteger(price) || price < 1 || price > 100000000) throw error(400, 'Harga jual tidak valid.');
         if (typeof enabled !== 'boolean') throw error(400, 'Status produk tidak valid.');
         if (priceMode != null && priceMode !== 'auto' && priceMode !== 'manual') throw error(400, 'Mode harga tidak valid.');
+        const origPrice = originalPrice == null || originalPrice === '' ? null : Number(originalPrice);
+        if (origPrice != null && (!Number.isSafeInteger(origPrice) || origPrice < 1 || origPrice > 100000000)) throw error(400, 'Harga coret tidak valid.');
+        const voucherAllowed = allowVoucher !== false;
         const mode = priceMode === 'manual' ? 'manual' : 'auto';
         // ponytail: katalog dibaca dari tabel sinkron; SKU baru yang belum tersinkron tetap ditolak sampai sinkron berikutnya.
         const { rows: supplierRows } = await pool.query(`SELECT name, game, category, variant, price FROM supplier_products WHERE sku = $1 AND ${supplierRowWhere}`, [sku]);
@@ -840,15 +861,15 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         if (!item && enabled) throw error(409, 'SKU tidak ada di katalog supplier aktif.');
         if (item && enabled && !formatFor(item.game, item.category)) throw error(422, 'Format tujuan produk ini belum didukung checkout.');
         const { rows } = item
-          ? await pool.query(`INSERT INTO products (id, name, game, price, digi_sku, customer_format, enabled, price_mode) VALUES ($1, $2, $3, $4, $1, $6, $5, $7)
-            ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, game = EXCLUDED.game, price = EXCLUDED.price, digi_sku = EXCLUDED.digi_sku, enabled = EXCLUDED.enabled, price_mode = EXCLUDED.price_mode
-            RETURNING id, name, game, price, enabled, price_mode, gangguan`, [sku, item.name, item.game, price, enabled, formatFor(item.game, item.category), mode])
-          : await pool.query('UPDATE products SET price = $2, enabled = false, price_mode = $3 WHERE id = $1 RETURNING id, name, game, price, enabled, price_mode, gangguan', [sku, price, mode]);
+          ? await pool.query(`INSERT INTO products (id, name, game, price, digi_sku, customer_format, enabled, price_mode, original_price, allow_voucher) VALUES ($1, $2, $3, $4, $1, $6, $5, $7, $8, $9)
+            ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, game = EXCLUDED.game, price = EXCLUDED.price, digi_sku = EXCLUDED.digi_sku, enabled = EXCLUDED.enabled, price_mode = EXCLUDED.price_mode, original_price = EXCLUDED.original_price, allow_voucher = EXCLUDED.allow_voucher
+            RETURNING id, name, game, price, original_price, allow_voucher, enabled, price_mode, gangguan`, [sku, item.name, item.game, price, enabled, formatFor(item.game, item.category), mode, origPrice, voucherAllowed])
+          : await pool.query('UPDATE products SET price = $2, enabled = false, price_mode = $3, original_price = $4, allow_voucher = $5 WHERE id = $1 RETURNING id, name, game, price, original_price, allow_voucher, enabled, price_mode, gangguan', [sku, price, mode, origPrice, voucherAllowed]);
         if (!rows[0]) throw error(404, 'Produk tidak ditemukan.');
         return send(res, 200, { product: {
           sku: rows[0].id, name: rows[0].name, game: rows[0].game, category: item?.category ?? null, variant: item?.variant ?? null, cost: item?.price ?? null,
           supported: Boolean(formatFor(item ? item.game : rows[0].game, item?.category ?? null)),
-          missing: !item, price: rows[0].price, enabled: rows[0].enabled, priceMode: rows[0].price_mode === 'manual' ? 'manual' : 'auto', ...(rows[0].gangguan === true ? { gangguan: true } : {}),
+          missing: !item, price: rows[0].price, ...(rows[0].original_price != null ? { originalPrice: rows[0].original_price } : {}), ...(rows[0].allow_voucher === false ? { allowVoucher: false } : {}), enabled: rows[0].enabled, priceMode: rows[0].price_mode === 'manual' ? 'manual' : 'auto', ...(rows[0].gangguan === true ? { gangguan: true } : {}),
         } });
       }
       if (path === '/api/admin/vouchers' || path.startsWith('/api/admin/vouchers/')) {
@@ -910,7 +931,7 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         try { body = await readJson(req); } catch (err) { throw err.status ? err : error(400, err.message); }
         const code = String(body?.code || '').trim().toUpperCase();
         if (!/^[A-Z0-9_-]{3,24}$/.test(code)) throw error(400, 'Kode voucher tidak valid.');
-        const { rows } = await pool.query(`SELECT id, name, price, gangguan, game,
+        const { rows } = await pool.query(`SELECT id, name, price, gangguan, game, allow_voucher,
           (SELECT s.category FROM supplier_products s WHERE s.sku = products.id AND s.synced_at = (SELECT max(synced_at) FROM supplier_products) LIMIT 1) AS category,
           (SELECT s.price FROM supplier_products s WHERE s.sku = products.id AND s.synced_at = (SELECT max(synced_at) FROM supplier_products) LIMIT 1) AS admin_cost,
           EXISTS(SELECT 1 FROM admin_users a WHERE a.user_id = $2) AS admin
@@ -938,7 +959,7 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
           tokenHash = guestTokenHash(guestToken);
         }
         if (!checkoutReady(env)) throw error(503, 'Checkout belum siap.');
-        const { rows } = await pool.query(`SELECT id, name, price, digi_sku, customer_format, gangguan, game,
+        const { rows } = await pool.query(`SELECT id, name, price, digi_sku, customer_format, gangguan, game, allow_voucher,
           (SELECT s.category FROM supplier_products s WHERE s.sku = products.id AND s.synced_at = (SELECT max(synced_at) FROM supplier_products) LIMIT 1) AS category,
           (SELECT s.price FROM supplier_products s WHERE s.sku = products.id AND s.synced_at = (SELECT max(synced_at) FROM supplier_products) LIMIT 1) AS admin_cost,
           EXISTS(SELECT 1 FROM admin_users a WHERE a.user_id = $2) AS admin

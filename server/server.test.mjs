@@ -2452,3 +2452,28 @@ test('checkout anti klik-ganda hanya reuse dalam 30 detik dengan harga dan kanal
     assert.equal(dedupParams[6], 'qris');
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
+
+test('voucher menolak produk yang allow_voucher = false dan menjaga batas anti-rugi modal + QRIS', async () => {
+  let productRow = { id: 'wdp1', name: 'WDP', price: 30400, gangguan: false, game: 'MOBILE LEGENDS', allow_voucher: false, category: 'Games', admin_cost: 29850, admin: false };
+  const pool = {
+    async query(sql) {
+      if (sql.includes('FROM products WHERE id = $1')) return { rows: [productRow] };
+      if (sql.includes('FROM vouchers WHERE code = $1')) return { rows: [{ code: 'OPENML', label: '', kind: 'fixed', value: 1500, min_order: 25000, max_discount: null, quota: 50, used: 0, per_user: 1, new_buyers_only: false, target_category: 'Games', target_game: null, active: true, ends_at: null }] };
+      if (sql.includes('FROM voucher_redemptions')) return { rows: [{ count: 0 }] };
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const server = createServer(createHandler({ pool, env, fetchImpl: withAuth(async () => ({ ok: true, json: async () => ({}) })) })).listen(portAman(), '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const blocked = await fetch(`${base}/api/voucher`, { method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders }, body: JSON.stringify({ code: 'OPENML', productId: 'wdp1' }) });
+    assert.equal(blocked.status, 400);
+    assert.match((await blocked.json()).error, /tidak berlaku untuk produk promo/);
+
+    productRow = { ...productRow, allow_voucher: true };
+    const lossGuard = await fetch(`${base}/api/voucher`, { method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders }, body: JSON.stringify({ code: 'OPENML', productId: 'wdp1' }) });
+    assert.equal(lossGuard.status, 400);
+    assert.match((await lossGuard.json()).error, /melebihi batas promo/);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});

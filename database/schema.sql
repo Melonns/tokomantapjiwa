@@ -38,9 +38,13 @@ CREATE TABLE IF NOT EXISTS products (
   -- ponytail: 'auto' = harga jual dihitung ulang dari modal + aturan kategori tiap sinkron katalog supplier; 'manual' = dikunci admin.
   price_mode text NOT NULL DEFAULT 'auto' CHECK (price_mode IN ('auto', 'manual')),
   -- ponytail: tanda gangguan penyedia. Produk gangguan disembunyikan dari katalog pembeli, tidak bisa dipakai voucher, dan checkout-nya ditolak.
-  gangguan boolean NOT NULL DEFAULT false
+  gangguan boolean NOT NULL DEFAULT false,
+  original_price integer CHECK (original_price IS NULL OR original_price BETWEEN 1 AND 100000000),
+  allow_voucher boolean NOT NULL DEFAULT true
 );
 CREATE INDEX IF NOT EXISTS products_enabled_idx ON products (game, id) WHERE enabled;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS original_price integer CHECK (original_price IS NULL OR original_price BETWEEN 1 AND 100000000);
+ALTER TABLE products ADD COLUMN IF NOT EXISTS allow_voucher boolean NOT NULL DEFAULT true;
 
 -- Cermin katalog supplier. Diisi server lewat POST /api/admin/supplier-products/sync (pull price-list Digiflazz),
 -- dibaca panel admin dari DB supaya tidak memanggil Digiflazz tiap kali dibuka (limitasi rc 83).
