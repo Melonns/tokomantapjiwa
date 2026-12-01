@@ -87,12 +87,14 @@ CREATE TABLE IF NOT EXISTS orders (
   refund_note text,
   digiflazz_claimed_at timestamptz,
   digi_checked_at timestamptz,
+  digi_retry_count integer NOT NULL DEFAULT 0 CHECK (digi_retry_count >= 0),
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   CHECK (digiflazz_claimed_at IS NULL OR status IN ('fulfillment_pending', 'fulfilled', 'fulfillment_failed', 'manual_review', 'refunded'))
 );
 ALTER TABLE orders ALTER COLUMN owner_id DROP NOT NULL;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS guest_token_hash text CHECK (guest_token_hash IS NULL OR guest_token_hash ~ '^[a-f0-9]{64}$');
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS digi_retry_count integer NOT NULL DEFAULT 0 CHECK (digi_retry_count >= 0);
 CREATE INDEX IF NOT EXISTS orders_owner_created_idx ON orders (owner_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS orders_attention_idx ON orders (updated_at) WHERE status IN ('payment_paid', 'fulfillment_pending', 'manual_review', 'fulfillment_failed');
 CREATE INDEX IF NOT EXISTS orders_environment_paid_at_idx ON orders (payment_environment, paid_at) WHERE paid_at IS NOT NULL;

@@ -201,13 +201,19 @@ async function authenticatedOwner(req, fetchImpl, env) {
   return user.id;
 }
 
+export function digiRefId(row) {
+  const retry = Number(row?.digi_retry_count || 0);
+  return retry > 0 ? `${row.id}-r${retry}` : row.id;
+}
+
 export function digiRequest(row, env) {
+  const refId = digiRefId(row);
   return {
     username: env.DIGIFLAZZ_USERNAME,
     buyer_sku_code: row.digi_sku,
     customer_no: row.customer_no,
-    ref_id: row.id,
-    sign: createHash('md5').update(env.DIGIFLAZZ_USERNAME + env.DIGIFLAZZ_API_KEY + row.id).digest('hex'),
+    ref_id: refId,
+    sign: createHash('md5').update(env.DIGIFLAZZ_USERNAME + env.DIGIFLAZZ_API_KEY + refId).digest('hex'),
     ...(env.DIGIFLAZZ_TESTING === 'true' ? { testing: true } : {}),
     // ponytail: batas harga yang mau dibayar = harga modal supplier, bukan harga jual; voucher besar tidak boleh membuat pesanan mustahil dipenuhi.
     ...(row.cost ? { max_price: Number(row.cost) } : {})
@@ -222,7 +228,7 @@ async function submitDigi(pool, fetchImpl, env, row) {
     const data = response?.data;
     // Ambiguous or mismatched responses require manual review, never an automatic fresh ref_id.
     let status = 'manual_review';
-    if (data?.ref_id === row.id && data?.buyer_sku_code === row.digi_sku && data?.customer_no === row.customer_no) {
+    if (data?.ref_id === digiRefId(row) && data?.buyer_sku_code === row.digi_sku && data?.customer_no === row.customer_no) {
       if (data.status === 'Sukses' && data.rc === '00') status = 'fulfilled';
       else if (data.status === 'Gagal' && ['02', '44'].includes(String(data.rc))) status = 'fulfillment_failed';
       else if (String(data.status || '').trim().toLowerCase() === 'pending') status = 'fulfillment_pending';
@@ -252,7 +258,7 @@ async function claimAndFulfill(pool, fetchImpl, env, orderId) {
   // Atomic claim across processes; never auto-resubmit after a network timeout/crash.
   const claim = await pool.query(`UPDATE orders SET status = 'fulfillment_pending', digiflazz_claimed_at = now(), updated_at = now()
     WHERE id = $1 AND status = 'payment_paid' AND digiflazz_claimed_at IS NULL
-    RETURNING id, digi_sku, customer_no, price,
+    RETURNING id, digi_sku, customer_no, price, digi_retry_count,
       (SELECT price FROM supplier_products WHERE sku = orders.digi_sku) AS cost`, [orderId]);
   if (!claim.rows[0]) return false;
   notifyOrder(pool, fetchImpl, env, 'paid', orderId);
@@ -410,7 +416,7 @@ export async function reconcilePending(pool, fetchImpl, env, order) {
       const { rows } = await pool.query(`UPDATE orders SET digi_checked_at = now(), updated_at = now()
         WHERE id = $1 AND status = 'fulfillment_pending' AND digiflazz_claimed_at < now() - interval '1 minute'
           AND (digi_checked_at IS NULL OR digi_checked_at < now() - interval '1 minute')
-        RETURNING id, digi_sku, customer_no, price, (SELECT price FROM supplier_products WHERE sku = orders.digi_sku) AS cost`, [order.id]);
+        RETURNING id, digi_sku, customer_no, price, digi_retry_count, (SELECT price FROM supplier_products WHERE sku = orders.digi_sku) AS cost`, [order.id]);
       if (!rows[0]) return order;
       await submitDigi(pool, fetchImpl, env, rows[0]);
       console.error('[reconcile] fulfillment:', order.id, 'diperiksa ulang ke Digiflazz');
@@ -790,7 +796,7 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         if (!idPattern.test(id)) throw error(404, 'Pesanan tidak ditemukan.');
         // ponytail: hanya pesanan yang sudah dibayar dan gagal kirim. Reset klaim supaya claimAndFulfill bisa jalan lagi;
         // manual_review sengaja tidak ikut karena hasil Digiflazz-nya belum pasti.
-        const { rows } = await pool.query(`UPDATE orders SET status = 'payment_paid', digiflazz_claimed_at = NULL, fulfillment_note = NULL, updated_at = now()
+        const { rows } = await pool.query(`UPDATE orders SET status = 'payment_paid', digiflazz_claimed_at = NULL, fulfillment_note = NULL, digi_retry_count = COALESCE(digi_retry_count, 0) + 1, updated_at = now()
           WHERE id = $1 AND status = 'fulfillment_failed' AND paid_at IS NOT NULL RETURNING id`, [id]);
         if (!rows[0]) throw error(409, 'Hanya pesanan gagal kirim yang bisa dicoba ulang.');
         await claimAndFulfill(pool, fetchImpl, env, id);
@@ -1449,7 +1455,7 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
           WHERE id = $1 AND status IN ('fulfillment_pending', 'manual_review') AND paid_at IS NOT NULL
             AND (digiflazz_claimed_at IS NULL OR digiflazz_claimed_at < now() - interval '5 minutes')
             AND (digi_checked_at IS NULL OR digi_checked_at < now() - interval '5 minutes')
-          RETURNING id, digi_sku, customer_no, price, (SELECT price FROM supplier_products WHERE sku = orders.digi_sku) AS cost`, [id]);
+          RETURNING id, digi_sku, customer_no, price, digi_retry_count, (SELECT price FROM supplier_products WHERE sku = orders.digi_sku) AS cost`, [id]);
         if (!rows[0]) throw error(409, 'Belum waktunya diperiksa atau status tidak sesuai.');
         await submitDigi(pool, fetchImpl, env, rows[0]);
         return send(res, 200, { checked: true });

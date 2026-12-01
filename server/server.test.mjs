@@ -2477,3 +2477,52 @@ test('voucher menolak produk yang allow_voucher = false dan menjaga batas anti-r
     assert.match((await lossGuard.json()).error, /melebihi batas promo/);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
+
+test('retry-fulfillment mengirim ref_id baru (-r1) agar Digiflazz tidak mengembalikan hasil gagal lama', async () => {
+  const id = '165293dd-696f-4ca8-bd5d-02da2c27f807';
+  let retryCount = 0;
+  let seenDigiBody = null;
+  let finalStatus = 'fulfillment_failed';
+  const pool = {
+    async query(sql, params) {
+      if (sql.includes('FROM admin_users')) return { rows: [{ ok: 1 }] };
+      if (sql.includes('digi_retry_count = COALESCE(digi_retry_count, 0) + 1')) {
+        retryCount += 1;
+        return { rows: [{ id }] };
+      }
+      if (sql.includes("SET status = 'fulfillment_pending'")) {
+        return { rows: [{ id, digi_sku: 'pre36504231', customer_no: '082336844545', price: 20600, digi_retry_count: retryCount, cost: 21000 }] };
+      }
+      if (sql.includes("UPDATE orders SET status = $2")) {
+        finalStatus = params[1];
+        return { rows: [{ id, status: finalStatus, productName: 'SHOPEE PAY 20.000', price: 20600, sn: params[2] }] };
+      }
+      if (sql.includes('SELECT status, fulfillment_sn AS "sn"')) {
+        return { rows: [{ status: finalStatus, sn: 'SN123', note: null }] };
+      }
+      if (sql.includes('SELECT id, owner_id, product_name')) return { rows: [] };
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const server = createServer(createHandler({
+    pool, env,
+    fetchImpl: withAuth(async (url, opts) => {
+      if (url === 'https://api.digiflazz.com/v1/transaction') {
+        seenDigiBody = JSON.parse(opts.body);
+        return { ok: true, status: 200, json: async () => ({ data: { ref_id: `${id}-r1`, buyer_sku_code: 'pre36504231', customer_no: '082336844545', status: 'Sukses', rc: '00', sn: 'SN123' } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    }),
+  })).listen(portAman(), '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/admin/orders/${id}/retry-fulfillment`, {
+      method: 'POST', headers: { ...authHeaders },
+    });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(seenDigiBody.ref_id, `${id}-r1`);
+    assert.equal(body.status, 'fulfilled');
+    assert.equal(body.sn, 'SN123');
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});

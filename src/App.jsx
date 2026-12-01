@@ -1778,7 +1778,9 @@ function App() {
     setRetryBusy(order.id)
     try {
       const data = await request(`/api/admin/orders/${encodeURIComponent(order.id)}/retry-fulfillment`, { method: 'POST', headers: await authHeaders() })
-      showToast('ok', 'Pengiriman diulang', `${order.productName} · ${statusLabel(data.status)}`)
+      const toastType = data.status === 'fulfilled' ? 'ok' : data.status === 'fulfillment_failed' ? 'error' : 'info'
+      const toastTitle = data.status === 'fulfilled' ? 'Pesanan berhasil dikirim ulang' : data.status === 'fulfillment_failed' ? 'Kirim ulang masih gagal' : 'Pengiriman diproses ulang'
+      showToast(toastType, toastTitle, [order.productName, statusLabel(data.status), data.note].filter(Boolean).join(' · '))
       setAdminRetry((value) => value + 1)
     } catch (error) {
       showToast('error', 'Gagal mengulang', error.message)
