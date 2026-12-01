@@ -206,6 +206,13 @@ export function digiRefId(row) {
   return retry > 0 ? `${row.id}-r${retry}` : row.id;
 }
 
+export function parseDigiRefId(refId) {
+  const raw = String(refId || '').trim();
+  const match = raw.match(/^(.*?)(?:-r([1-9]\d*))?$/);
+  if (!match || !idPattern.test(match[1])) return null;
+  return { orderId: match[1], retryCount: match[2] ? Number(match[2]) : 0 };
+}
+
 export function digiRequest(row, env) {
   const refId = digiRefId(row);
   return {
@@ -1491,38 +1498,40 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         }
         const data = notice?.data;
         const refId = String(data?.ref_id || '');
+        const parsedRef = parseDigiRefId(refId);
         // ponytail: ref id di luar pola pesanan toko cukup dijawab 200 supaya Digiflazz tidak mengulang kirim.
-        if (!idPattern.test(refId)) {
+        if (!parsedRef) {
           console.error(`[webhook] digiflazz: notifikasi tanpa ref id pesanan diabaikan (event: ${event || 'tanpa header'})`);
           return send(res, 200, { received: true, applied: false });
         }
+        const { orderId, retryCount } = parsedRef;
         const status = String(data?.status || '');
         const nickname = cleanNickname(data?.sn);
         const checkStatus = status === 'Pending' || String(data?.rc) === '03' ? 'pending' : status === 'Sukses' && String(data?.rc) === '00' && nickname ? 'success' : status === 'Gagal' ? 'failed' : null;
-        if (checkStatus && Object.values(checkGames).some(game => game.sku === data?.buyer_sku_code)) {
-          if (await applyAndNotifyCheck({ refId, sku: data?.buyer_sku_code, customerNo: data?.customer_no, status: checkStatus, nickname })) {
+        if (retryCount === 0 && checkStatus && Object.values(checkGames).some(game => game.sku === data?.buyer_sku_code)) {
+          if (await applyAndNotifyCheck({ refId: orderId, sku: data?.buyer_sku_code, customerNo: data?.customer_no, status: checkStatus, nickname })) {
             return send(res, 200, { received: true, applied: true });
           }
         }
         if (status === 'Pending') {
-          await pool.query("UPDATE orders SET updated_at = now() WHERE id = $1 AND digi_sku = $2 AND customer_no = $3 AND status = 'fulfillment_pending'", [refId, data?.buyer_sku_code, data?.customer_no]);
+          await pool.query("UPDATE orders SET updated_at = now() WHERE id = $1 AND COALESCE(digi_retry_count, 0) = $2 AND digi_sku = $3 AND customer_no = $4 AND status = 'fulfillment_pending'", [orderId, retryCount, data?.buyer_sku_code, data?.customer_no]);
           return send(res, 200, { received: true });
         }
         const next = status === 'Sukses' && String(data?.rc) === '00' ? 'fulfilled' : status === 'Gagal' && ['02', '44'].includes(String(data?.rc)) ? 'fulfillment_failed' : 'manual_review';
         const sn = typeof data?.sn === 'string' && data.sn.trim() ? data.sn.trim().slice(0, 120) : null;
         const note = typeof data?.message === 'string' && data.message.trim() ? data.message.trim().slice(0, 200) : null;
-        const { rows } = await pool.query("UPDATE orders SET status = $2, fulfillment_sn = COALESCE($3, fulfillment_sn), fulfillment_note = COALESCE($4, fulfillment_note), updated_at = now() WHERE id = $1 AND digi_sku = $5 AND customer_no = $6 AND status IN ('fulfillment_pending', 'manual_review') RETURNING id, status, product_name AS \"productName\", price, fulfillment_sn AS \"sn\"", [refId, next, sn, note, data?.buyer_sku_code, data?.customer_no]);
+        const { rows } = await pool.query("UPDATE orders SET status = $2, fulfillment_sn = COALESCE($3, fulfillment_sn), fulfillment_note = COALESCE($4, fulfillment_note), updated_at = now() WHERE id = $1 AND digi_sku = $5 AND customer_no = $6 AND COALESCE(digi_retry_count, 0) = $7 AND status IN ('fulfillment_pending', 'manual_review') RETURNING id, status, product_name AS \"productName\", price, fulfillment_sn AS \"sn\"", [orderId, next, sn, note, data?.buyer_sku_code, data?.customer_no, retryCount]);
         if (!rows[0]) return send(res, 200, { received: true, applied: false });
         if (next === 'fulfilled') {
-          notifyOrder(pool, fetchImpl, env, 'fulfilled', refId);
+          notifyOrder(pool, fetchImpl, env, 'fulfilled', orderId);
           const priceLabel = Number.isFinite(Number(rows[0].price)) ? ` · Rp ${new Intl.NumberFormat('id-ID').format(Number(rows[0].price))}` : '';
-          sendTelegramAlert(fetchImpl, env, `Pesanan selesai · ${rows[0].productName || data?.buyer_sku_code || 'Produk'}${priceLabel} · pesanan ${refId}${rows[0].sn || sn ? ` · SN: ${rows[0].sn || sn}` : ''}`);
+          sendTelegramAlert(fetchImpl, env, `Pesanan selesai · ${rows[0].productName || data?.buyer_sku_code || 'Produk'}${priceLabel} · pesanan ${orderId}${rows[0].sn || sn ? ` · SN: ${rows[0].sn || sn}` : ''}`);
         } else if (next === 'fulfillment_failed') {
-          notifyOrder(pool, fetchImpl, env, 'failed', refId);
+          notifyOrder(pool, fetchImpl, env, 'failed', orderId);
           const reason = String(data?.rc) === '44' ? 'Saldo Digiflazz tidak cukup — isi saldo lalu klik Kirim ulang di Admin' : 'Pengiriman Digiflazz gagal';
-          alertPayment(fetchImpl, env, refId, reason, note || 'transaksi gagal di provider');
+          alertPayment(fetchImpl, env, orderId, reason, note || 'transaksi gagal di provider');
         } else if (next === 'manual_review') {
-          alertPayment(fetchImpl, env, refId, 'Pengiriman Digiflazz perlu ditinjau', note || `status=${status || '-'}`);
+          alertPayment(fetchImpl, env, orderId, 'Pengiriman Digiflazz perlu ditinjau', note || `status=${status || '-'}`);
         }
         return send(res, 200, { received: true });
       }

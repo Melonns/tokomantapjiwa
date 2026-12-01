@@ -2526,3 +2526,31 @@ test('retry-fulfillment mengirim ref_id baru (-r1) agar Digiflazz tidak mengemba
     assert.equal(body.sn, 'SN123');
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
+
+test('webhook digiflazz menerima ref_id retry (-r1) dan memperbarui pesanan terkait', async () => {
+  const id = '165293dd-696f-4ca8-bd5d-02da2c27f807';
+  let updatedArgs = null;
+  const pool = {
+    async query(sql, params) {
+      if (sql.includes('UPDATE orders SET status = $2')) {
+        updatedArgs = params;
+        return { rows: [{ id, status: 'fulfilled', productName: 'SHOPEE PAY 20.000', price: 20600, sn: 'SN-RETRY-1' }] };
+      }
+      if (sql.includes('SELECT id, owner_id, product_name')) return { rows: [] };
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const server = createServer(createHandler({ pool, env: { ...env, DIGIFLAZZ_WEBHOOK_SECRET: 'digi-secret' }, fetchImpl: withAuth(async () => ({ ok: true, json: async () => ({}) })) })).listen(portAman(), '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const raw = JSON.stringify({ data: { ref_id: `${id}-r1`, buyer_sku_code: 'pre36504231', customer_no: '082336844545', status: 'Sukses', rc: '00', sn: 'SN-RETRY-1', message: 'Transaksi Sukses' } });
+    const sig = createHmac('sha1', 'digi-secret').update(raw, 'utf8').digest('hex');
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/webhooks/digiflazz`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-digiflazz-event': 'update', 'x-hub-signature': `sha1=${sig}` }, body: raw,
+    });
+    assert.equal(response.status, 200);
+    assert.equal(updatedArgs[0], id);
+    assert.equal(updatedArgs[1], 'fulfilled');
+    assert.equal(updatedArgs[6], 1);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
