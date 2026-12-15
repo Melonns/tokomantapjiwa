@@ -2738,3 +2738,28 @@ test('promo produk otomatis kembali ke harga coret setelah promo_ends_at kedaluw
     assert.ok(live.promoEndsAt);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
+
+test('webhook midtrans memverifikasi tanda tangan dengan MIDTRANS_SIGNATURE_KEY bila diisi', async () => {
+  const id = '972c57da-6209-4502-81b4-5398ad77fd3d';
+  const pool = {
+    async query(sql) {
+      if (sql.includes("UPDATE orders SET status = 'payment_paid'")) return { rows: [{ id, status: 'payment_paid' }] };
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const customEnv = { ...env, MIDTRANS_SERVER_KEY: 'Mid-server-api', MIDTRANS_SIGNATURE_KEY: 'Mid-sig-secret' };
+  const server = createServer(createHandler({ pool, env: customEnv, fetchImpl: withAuth(async () => ({ ok: true, json: async () => ({}) })) })).listen(portAman(), '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const url = `http://127.0.0.1:${server.address().port}/api/webhooks/midtrans`;
+    const baseBody = { order_id: id, status_code: '201', gross_amount: '27900.00', transaction_status: 'pending', fraud_status: 'accept' };
+
+    const badSig = createHash('sha512').update(baseBody.order_id + baseBody.status_code + baseBody.gross_amount + customEnv.MIDTRANS_SERVER_KEY).digest('hex');
+    const badRes = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...baseBody, signature_key: badSig }) });
+    assert.equal(badRes.status, 401);
+
+    const goodSig = createHash('sha512').update(baseBody.order_id + baseBody.status_code + baseBody.gross_amount + customEnv.MIDTRANS_SIGNATURE_KEY).digest('hex');
+    const goodRes = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...baseBody, signature_key: goodSig }) });
+    assert.equal(goodRes.status, 200);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});

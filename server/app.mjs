@@ -1494,7 +1494,8 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
       if (req.method === 'POST' && path === '/api/webhooks/midtrans') {
         const notice = await readJson(req);
         const noticeStatus = String(notice?.transaction_status || '');
-        const sah = paymentSignature(notice, env.MIDTRANS_SERVER_KEY);
+        const webhookKey = env.MIDTRANS_SIGNATURE_KEY || env.MIDTRANS_SERVER_KEY;
+        const sah = paymentSignature(notice, webhookKey);
         if (!sah) throw error(401, 'Notifikasi tidak sah.');
         const idToko = idPattern.test(String(notice?.order_id || ''));
         // ponytail: log hanya setelah signature lolos, supaya endpoint publik tidak bisa membanjiri log dengan isi pilihannya sendiri.
@@ -1504,7 +1505,7 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         // ponytail: dua provider bisa aktif bergantian; syarat provider ikut di dalam UPDATE supaya notifikasi satu
         // provider tidak bisa menyentuh tagihan provider lain, tanpa query tambahan yang bisa balapan.
         if (['settlement', 'capture'].includes(noticeStatus)) {
-          if (!verifiedPayment(notice, env.MIDTRANS_SERVER_KEY)) {
+          if (!verifiedPayment(notice, webhookKey)) {
             alertPayment(fetchImpl, env, notice.order_id, 'Notifikasi pembayaran tidak lolos verifikasi', `status=${noticeStatus} fraud=${notice.fraud_status || '-'}`);
             return send(res, 200, { received: true, applied: false });
           }
