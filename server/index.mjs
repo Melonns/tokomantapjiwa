@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import pg from 'pg';
-import { createHandler, fetchDigiflazzBalance, handleTelegramCommand, reconcilePending, syncCatalogAndNotify } from './app.mjs';
+import { createHandler, fetchDigiflazzBalance, handleTelegramCommand, processDueAutoRetries, reconcilePending, syncCatalogAndNotify } from './app.mjs';
 
 if (!process.env.DATABASE_URL) throw Error('DATABASE_URL wajib diisi.');
 // ponytail: Sertifikat akar Supabase lama dipakai hanya bila berkasnya ada. Berkas itu tidak ikut Git
@@ -57,6 +57,20 @@ if (Number.isFinite(reconcileMinutes) && reconcileMinutes > 0) {
   setInterval(reconcileSweep, reconcileMinutes * 60 * 1000).unref();
   console.log(`[reconcile] jaring pengaman aktif setiap ${reconcileMinutes} menit`);
 }
+
+let autoRetryBusy = false;
+setInterval(async () => {
+  if (autoRetryBusy) return;
+  autoRetryBusy = true;
+  try {
+    const count = await processDueAutoRetries(pool, fetch, process.env);
+    if (count > 0) console.log(`[auto-retry] ${count} pesanan dikirim ulang otomatis`);
+  } catch (err) {
+    console.error('[auto-retry] gagal:', err?.message || String(err));
+  } finally {
+    autoRetryBusy = false;
+  }
+}, 15000).unref();
 
 // ponytail: Sinkronisasi katalog Digiflazz berkala (default 30 menit, minimum 10 menit) agar produk yang gangguan/kosong
 // otomatis disembunyikan dan mengirim alert Telegram sekali tanpa melanggar batas rate limit Digiflazz (rc 83).

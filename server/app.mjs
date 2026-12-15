@@ -201,6 +201,8 @@ async function authenticatedOwner(req, fetchImpl, env) {
   return user.id;
 }
 
+const AUTO_RETRY_MAX = 3;
+
 export function digiRefId(row) {
   const retry = Number(row?.digi_retry_count || 0);
   return retry > 0 ? `${row.id}-r${retry}` : row.id;
@@ -242,14 +244,20 @@ async function submitDigi(pool, fetchImpl, env, row) {
     }
     const sn = typeof data?.sn === 'string' && data.sn.trim() ? data.sn.trim().slice(0, 120) : null;
     const note = typeof data?.message === 'string' && data.message.trim() ? data.message.trim().slice(0, 200) : null;
-    const { rows: done } = await pool.query("UPDATE orders SET status = $2, fulfillment_sn = COALESCE($3, fulfillment_sn), fulfillment_note = COALESCE($4, fulfillment_note), updated_at = now() WHERE id = $1 AND status = 'fulfillment_pending' RETURNING id, status, product_name AS \"productName\", price, fulfillment_sn AS \"sn\"", [row.id, status, sn, note]);
+    const retryCount = Number(row?.digi_retry_count || 0);
+    const willAutoRetry = status === 'fulfillment_failed' && String(data?.rc) === '02' && retryCount < AUTO_RETRY_MAX;
+    const { rows: done } = await pool.query("UPDATE orders SET status = $2, fulfillment_sn = COALESCE($3, fulfillment_sn), fulfillment_note = COALESCE($4, fulfillment_note), digi_next_retry_at = CASE WHEN $5::boolean THEN now() + interval '75 seconds' ELSE NULL END, updated_at = now() WHERE id = $1 AND status = 'fulfillment_pending' RETURNING id, status, product_name AS \"productName\", price, fulfillment_sn AS \"sn\"", [row.id, status, sn, note, willAutoRetry]);
     if (done[0]?.status === 'fulfilled') {
       notifyOrder(pool, fetchImpl, env, 'fulfilled', row.id);
       const priceLabel = Number.isFinite(Number(done[0].price)) ? ` · Rp ${new Intl.NumberFormat('id-ID').format(Number(done[0].price))}` : '';
       sendTelegramAlert(fetchImpl, env, `Pesanan selesai · ${done[0].productName || row.digi_sku || 'Produk'}${priceLabel} · pesanan ${row.id}${done[0].sn ? ` · SN: ${done[0].sn}` : ''}`);
-    } else if (done[0]?.status === 'fulfillment_failed') {
+    } else if (done[0]?.status === 'fulfillment_failed' && !willAutoRetry) {
       notifyOrder(pool, fetchImpl, env, 'failed', row.id);
-      const reason = String(data?.rc) === '44' ? 'Saldo Digiflazz tidak cukup — isi saldo lalu klik Kirim ulang di Admin' : 'Pengiriman Digiflazz gagal';
+      const reason = String(data?.rc) === '44'
+        ? 'Saldo Digiflazz tidak cukup — isi saldo lalu klik Kirim ulang di Admin'
+        : retryCount >= AUTO_RETRY_MAX
+          ? 'Pengiriman Digiflazz gagal setelah 3x percobaan ulang'
+          : 'Pengiriman Digiflazz gagal';
       alertPayment(fetchImpl, env, row.id, reason, note || 'transaksi gagal di provider');
     } else if (done[0]?.status === 'manual_review') alertPayment(fetchImpl, env, row.id, 'Pengiriman Digiflazz belum pasti', note || 'balasan tidak final');
   } catch (err) {
@@ -271,6 +279,30 @@ async function claimAndFulfill(pool, fetchImpl, env, orderId) {
   notifyOrder(pool, fetchImpl, env, 'paid', orderId);
   await submitDigi(pool, fetchImpl, env, claim.rows[0]);
   return true;
+}
+
+export async function processDueAutoRetries(pool, fetchImpl, env = process.env) {
+  if (!ready(env)) return 0;
+  const { rows } = await pool.query(`SELECT id FROM orders
+    WHERE status = 'fulfillment_failed' AND paid_at IS NOT NULL AND refunded_at IS NULL
+      AND digi_next_retry_at IS NOT NULL AND digi_next_retry_at <= now()
+      AND COALESCE(digi_retry_count, 0) < $1
+    ORDER BY digi_next_retry_at ASC LIMIT 10`, [AUTO_RETRY_MAX]);
+  let count = 0;
+  for (const { id } of rows) {
+    const claim = await pool.query(`UPDATE orders
+      SET status = 'fulfillment_pending', digi_retry_count = COALESCE(digi_retry_count, 0) + 1,
+          digiflazz_claimed_at = now(), digi_next_retry_at = NULL, fulfillment_note = NULL, updated_at = now()
+      WHERE id = $1 AND status = 'fulfillment_failed' AND paid_at IS NOT NULL AND refunded_at IS NULL
+        AND digi_next_retry_at IS NOT NULL AND digi_next_retry_at <= now()
+        AND COALESCE(digi_retry_count, 0) < $2
+      RETURNING id, digi_sku, customer_no, price, digi_retry_count,
+        (SELECT price FROM supplier_products WHERE sku = orders.digi_sku) AS cost`, [id, AUTO_RETRY_MAX]);
+    if (!claim.rows[0]) continue;
+    await submitDigi(pool, fetchImpl, env, claim.rows[0]);
+    count += 1;
+  }
+  return count;
 }
 
 // ponytail: aturan voucher dijaga di server (kuota, masa berlaku, batas per akun, khusus pembeli baru, target kategori/game) - browser cuma menampilkan hasil hitungannya.
@@ -803,7 +835,7 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         if (!idPattern.test(id)) throw error(404, 'Pesanan tidak ditemukan.');
         // ponytail: hanya pesanan yang sudah dibayar dan gagal kirim. Reset klaim supaya claimAndFulfill bisa jalan lagi;
         // manual_review sengaja tidak ikut karena hasil Digiflazz-nya belum pasti.
-        const { rows } = await pool.query(`UPDATE orders SET status = 'payment_paid', digiflazz_claimed_at = NULL, fulfillment_note = NULL, digi_retry_count = COALESCE(digi_retry_count, 0) + 1, updated_at = now()
+        const { rows } = await pool.query(`UPDATE orders SET status = 'payment_paid', digiflazz_claimed_at = NULL, fulfillment_note = NULL, digi_next_retry_at = NULL, digi_retry_count = COALESCE(digi_retry_count, 0) + 1, updated_at = now()
           WHERE id = $1 AND status = 'fulfillment_failed' AND paid_at IS NOT NULL RETURNING id`, [id]);
         if (!rows[0]) throw error(409, 'Hanya pesanan gagal kirim yang bisa dicoba ulang.');
         await claimAndFulfill(pool, fetchImpl, env, id);
@@ -1343,7 +1375,7 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         if (q) { values.push(`%${q}%`); where.push(`(product_name ILIKE $${values.length} OR id::text ILIKE $${values.length})`); }
         const clause = where.join(' AND ');
         const { rows: counted } = await pool.query(`SELECT count(*)::int AS total FROM orders WHERE ${clause}`, values);
-        const { rows } = await pool.query(`SELECT id, status, product_name AS "productName", price, discount, voucher_code AS "voucherCode", user_id AS "userId", zone_id AS "zoneId", created_at AS "createdAt" FROM orders WHERE ${clause} ORDER BY created_at DESC, id DESC LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, values);
+        const { rows } = await pool.query(`SELECT id, CASE WHEN status = 'fulfillment_failed' AND digi_next_retry_at IS NOT NULL THEN 'fulfillment_pending' ELSE status END AS status, product_name AS "productName", price, discount, voucher_code AS "voucherCode", user_id AS "userId", zone_id AS "zoneId", created_at AS "createdAt" FROM orders WHERE ${clause} ORDER BY created_at DESC, id DESC LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, values);
         return send(res, 200, { orders: rows, total: counted[0]?.total || 0, page, pageSize });
       }
       if (req.method === 'GET' && path.startsWith('/api/orders/')) {
@@ -1352,14 +1384,18 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         let rows;
         if (req.headers.authorization) {
           const ownerId = await authenticatedOwner(req, fetchImpl, env);
-          ({ rows } = await pool.query(`SELECT id, status, product_name AS "productName", price, discount, voucher_code AS "voucherCode", user_id AS "userId", zone_id AS "zoneId", fulfillment_sn AS "sn", fulfillment_note AS "fulfillmentNote", refund_note AS "refundNote", refunded_at AS "refundedAt", ${PAYMENT_DETAIL_COLUMNS}, (SELECT score FROM order_ratings WHERE order_id = orders.id) AS "ratingScore", (SELECT note FROM order_ratings WHERE order_id = orders.id) AS "ratingNote" FROM orders WHERE owner_id = $1 AND id = $2`, [ownerId, id]));
+          ({ rows } = await pool.query(`SELECT id, status, product_name AS "productName", price, discount, voucher_code AS "voucherCode", user_id AS "userId", zone_id AS "zoneId", fulfillment_sn AS "sn", fulfillment_note AS "fulfillmentNote", refund_note AS "refundNote", refunded_at AS "refundedAt", digi_next_retry_at AS "digiNextRetryAt", ${PAYMENT_DETAIL_COLUMNS}, (SELECT score FROM order_ratings WHERE order_id = orders.id) AS "ratingScore", (SELECT note FROM order_ratings WHERE order_id = orders.id) AS "ratingNote" FROM orders WHERE owner_id = $1 AND id = $2`, [ownerId, id]));
         } else {
           const tokenHash = guestTokenHash(requestGuestToken(req));
           if (!tokenHash) throw error(401, 'Sesi tidak valid.');
-          ({ rows } = await pool.query(`SELECT id, status, product_name AS "productName", price, discount, voucher_code AS "voucherCode", user_id AS "userId", zone_id AS "zoneId", fulfillment_sn AS "sn", fulfillment_note AS "fulfillmentNote", refund_note AS "refundNote", refunded_at AS "refundedAt", ${PAYMENT_DETAIL_COLUMNS}, NULL::int AS "ratingScore", NULL::text AS "ratingNote" FROM orders WHERE owner_id IS NULL AND guest_token_hash = $1 AND id = $2`, [tokenHash, id]));
+          ({ rows } = await pool.query(`SELECT id, status, product_name AS "productName", price, discount, voucher_code AS "voucherCode", user_id AS "userId", zone_id AS "zoneId", fulfillment_sn AS "sn", fulfillment_note AS "fulfillmentNote", refund_note AS "refundNote", refunded_at AS "refundedAt", digi_next_retry_at AS "digiNextRetryAt", ${PAYMENT_DETAIL_COLUMNS}, NULL::int AS "ratingScore", NULL::text AS "ratingNote" FROM orders WHERE owner_id IS NULL AND guest_token_hash = $1 AND id = $2`, [tokenHash, id]));
         }
         if (!rows[0]) throw error(404, 'Pesanan tidak ditemukan.');
-        return send(res, 200, { order: await reconcilePending(pool, fetchImpl, env, rows[0]) });
+        const order = await reconcilePending(pool, fetchImpl, env, rows[0]);
+        if (order.status === 'fulfillment_failed' && order.digiNextRetryAt) {
+          return send(res, 200, { order: { ...order, status: 'fulfillment_pending', fulfillmentNote: null, digiNextRetryAt: undefined } });
+        }
+        return send(res, 200, { order: { ...order, digiNextRetryAt: undefined } });
       }
       if (req.method === 'POST' && /^\/api\/orders\/[^/]+\/rating$/.test(path)) {
         const ownerId = await authenticatedOwner(req, fetchImpl, env);
@@ -1520,15 +1556,20 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         const next = status === 'Sukses' && String(data?.rc) === '00' ? 'fulfilled' : status === 'Gagal' && ['02', '44'].includes(String(data?.rc)) ? 'fulfillment_failed' : 'manual_review';
         const sn = typeof data?.sn === 'string' && data.sn.trim() ? data.sn.trim().slice(0, 120) : null;
         const note = typeof data?.message === 'string' && data.message.trim() ? data.message.trim().slice(0, 200) : null;
-        const { rows } = await pool.query("UPDATE orders SET status = $2, fulfillment_sn = COALESCE($3, fulfillment_sn), fulfillment_note = COALESCE($4, fulfillment_note), updated_at = now() WHERE id = $1 AND digi_sku = $5 AND customer_no = $6 AND COALESCE(digi_retry_count, 0) = $7 AND status IN ('fulfillment_pending', 'manual_review') RETURNING id, status, product_name AS \"productName\", price, fulfillment_sn AS \"sn\"", [orderId, next, sn, note, data?.buyer_sku_code, data?.customer_no, retryCount]);
+        const willAutoRetry = next === 'fulfillment_failed' && String(data?.rc) === '02' && retryCount < AUTO_RETRY_MAX;
+        const { rows } = await pool.query("UPDATE orders SET status = $2, fulfillment_sn = COALESCE($3, fulfillment_sn), fulfillment_note = COALESCE($4, fulfillment_note), digi_next_retry_at = CASE WHEN $8::boolean THEN now() + interval '75 seconds' ELSE NULL END, updated_at = now() WHERE id = $1 AND digi_sku = $5 AND customer_no = $6 AND COALESCE(digi_retry_count, 0) = $7 AND status IN ('fulfillment_pending', 'manual_review') RETURNING id, status, product_name AS \"productName\", price, fulfillment_sn AS \"sn\"", [orderId, next, sn, note, data?.buyer_sku_code, data?.customer_no, retryCount, willAutoRetry]);
         if (!rows[0]) return send(res, 200, { received: true, applied: false });
         if (next === 'fulfilled') {
           notifyOrder(pool, fetchImpl, env, 'fulfilled', orderId);
           const priceLabel = Number.isFinite(Number(rows[0].price)) ? ` · Rp ${new Intl.NumberFormat('id-ID').format(Number(rows[0].price))}` : '';
           sendTelegramAlert(fetchImpl, env, `Pesanan selesai · ${rows[0].productName || data?.buyer_sku_code || 'Produk'}${priceLabel} · pesanan ${orderId}${rows[0].sn || sn ? ` · SN: ${rows[0].sn || sn}` : ''}`);
-        } else if (next === 'fulfillment_failed') {
+        } else if (next === 'fulfillment_failed' && !willAutoRetry) {
           notifyOrder(pool, fetchImpl, env, 'failed', orderId);
-          const reason = String(data?.rc) === '44' ? 'Saldo Digiflazz tidak cukup — isi saldo lalu klik Kirim ulang di Admin' : 'Pengiriman Digiflazz gagal';
+          const reason = String(data?.rc) === '44'
+            ? 'Saldo Digiflazz tidak cukup — isi saldo lalu klik Kirim ulang di Admin'
+            : retryCount >= AUTO_RETRY_MAX
+              ? 'Pengiriman Digiflazz gagal setelah 3x percobaan ulang'
+              : 'Pengiriman Digiflazz gagal';
           alertPayment(fetchImpl, env, orderId, reason, note || 'transaksi gagal di provider');
         } else if (next === 'manual_review') {
           alertPayment(fetchImpl, env, orderId, 'Pengiriman Digiflazz perlu ditinjau', note || `status=${status || '-'}`);

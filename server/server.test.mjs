@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
 import { validateCheckout, verifiedPayment, paidStatus, customerNo } from './core.mjs';
-import { createHandler, digiRequest, handleTelegramCommand, reconcilePending, resetBalanceCache, setCachedBalance, syncCatalogAndNotify } from './app.mjs';
+import { createHandler, digiRequest, handleTelegramCommand, processDueAutoRetries, reconcilePending, resetBalanceCache, setCachedBalance, syncCatalogAndNotify } from './app.mjs';
 import { checkGames, checkReady, checkReport, checkRequest, checkResult, cleanNickname } from './check.mjs';
 
 // Port 0 membuat OS memilih port kosong yang dijamin tidak bentrok di CI maupun lokal.
@@ -2552,5 +2552,119 @@ test('webhook digiflazz menerima ref_id retry (-r1) dan memperbarui pesanan terk
     assert.equal(updatedArgs[0], id);
     assert.equal(updatedArgs[1], 'fulfilled');
     assert.equal(updatedArgs[6], 1);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test('auto-retry menjadwalkan ulang rc=02 tanpa notif Telegram dan menyamarkan status pembeli jadi loading', async () => {
+  const id = '165293dd-696f-4ca8-bd5d-02da2c27f807';
+  let scheduledRetry = null;
+  let telegramSent = false;
+  const pool = {
+    async query(sql, params) {
+      if (sql.includes('UPDATE orders SET status = $2')) {
+        scheduledRetry = params[7];
+        return { rows: [{ id, status: 'fulfillment_failed', productName: 'WDP', price: 27900, sn: null }] };
+      }
+      if (sql.includes('digi_next_retry_at AS "digiNextRetryAt"')) {
+        return { rows: [{ id, status: 'fulfillment_failed', productName: 'WDP', price: 27900, discount: 0, voucherCode: null, userId: '123', zoneId: '456', sn: null, fulfillmentNote: 'Transaksi Gagal', refundNote: null, refundedAt: null, digiNextRetryAt: new Date(Date.now() + 60000).toISOString(), paymentChannel: 'qris', paymentDetail: null, paymentExpiresAt: null }] };
+      }
+      if (sql.includes('SELECT id, owner_id, product_name')) return { rows: [] };
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const envWithTg = { ...env, DIGIFLAZZ_WEBHOOK_SECRET: 'digi-secret', TELEGRAM_BOT_TOKEN: 'bot', TELEGRAM_CHAT_ID: 'chat' };
+  const server = createServer(createHandler({
+    pool, env: envWithTg,
+    fetchImpl: withAuth(async (url) => {
+      if (String(url).includes('api.telegram.org')) telegramSent = true;
+      return { ok: true, json: async () => ({}) };
+    }),
+  })).listen(portAman(), '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const raw = JSON.stringify({ data: { ref_id: id, buyer_sku_code: 'wdp1', customer_no: '123456', status: 'Gagal', rc: '02', message: 'Transaksi Gagal' } });
+    const sig = createHmac('sha1', 'digi-secret').update(raw, 'utf8').digest('hex');
+    const hook = await fetch(`${base}/api/webhooks/digiflazz`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-digiflazz-event': 'update', 'x-hub-signature': `sha1=${sig}` }, body: raw,
+    });
+    assert.equal(hook.status, 200);
+    assert.equal(scheduledRetry, true);
+    assert.equal(telegramSent, false);
+
+    const orderRes = await fetch(`${base}/api/orders/${id}`, { headers: { ...authHeaders } });
+    assert.equal(orderRes.status, 200);
+    const orderBody = await orderRes.json();
+    assert.equal(orderBody.order.status, 'fulfillment_pending');
+    assert.equal(orderBody.order.fulfillmentNote, null);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test('processDueAutoRetries mengklaim atomik dengan ref_id baru dan mengirim notif Telegram setelah percobaan ke-3 gagal', async () => {
+  const id = '165293dd-696f-4ca8-bd5d-02da2c27f807';
+  let seenRefId = null;
+  let scheduledAfter3rd = null;
+  let telegramText = '';
+  const pool = {
+    async query(sql, params) {
+      if (sql.includes('SELECT id FROM orders')) return { rows: [{ id }] };
+      if (sql.includes('digi_retry_count = COALESCE(digi_retry_count, 0) + 1')) {
+        return { rows: [{ id, digi_sku: 'wdp1', customer_no: '123456', price: 27900, digi_retry_count: 3, cost: 27277 }] };
+      }
+      if (sql.includes('UPDATE orders SET status = $2')) {
+        scheduledAfter3rd = params[4];
+        return { rows: [{ id, status: 'fulfillment_failed', productName: 'WDP', price: 27900, sn: null }] };
+      }
+      if (sql.includes('SELECT id, owner_id, product_name')) return { rows: [] };
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const count = await processDueAutoRetries(pool, async (url, opts) => {
+    if (url === 'https://api.digiflazz.com/v1/transaction') {
+      seenRefId = JSON.parse(opts.body).ref_id;
+      return { ok: true, status: 200, json: async () => ({ data: { ref_id: `${id}-r3`, buyer_sku_code: 'wdp1', customer_no: '123456', status: 'Gagal', rc: '02', message: 'Transaksi Gagal' } }) };
+    }
+    if (String(url).includes('api.telegram.org')) {
+      telegramText = JSON.parse(opts.body).text;
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  }, { ...env, TELEGRAM_BOT_TOKEN: 'bot', TELEGRAM_CHAT_ID: 'chat' });
+  assert.equal(count, 1);
+  assert.equal(seenRefId, `${id}-r3`);
+  assert.equal(scheduledAfter3rd, false);
+  assert.match(telegramText, /3x percobaan ulang/);
+});
+
+test('rc=44 saldo Digiflazz tidak cukup tidak dijadwalkan auto-retry dan langsung kirim notif Telegram', async () => {
+  const id = '165293dd-696f-4ca8-bd5d-02da2c27f807';
+  let scheduledRetry = null;
+  let telegramText = '';
+  const pool = {
+    async query(sql, params) {
+      if (sql.includes('UPDATE orders SET status = $2')) {
+        scheduledRetry = params[7];
+        return { rows: [{ id, status: 'fulfillment_failed', productName: 'WDP', price: 27900, sn: null }] };
+      }
+      if (sql.includes('SELECT id, owner_id, product_name')) return { rows: [] };
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const server = createServer(createHandler({
+    pool, env: { ...env, DIGIFLAZZ_WEBHOOK_SECRET: 'digi-secret', TELEGRAM_BOT_TOKEN: 'bot', TELEGRAM_CHAT_ID: 'chat' },
+    fetchImpl: withAuth(async (url, opts) => {
+      if (String(url).includes('api.telegram.org')) telegramText = JSON.parse(opts.body).text;
+      return { ok: true, json: async () => ({}) };
+    }),
+  })).listen(portAman(), '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const raw = JSON.stringify({ data: { ref_id: id, buyer_sku_code: 'wdp1', customer_no: '123456', status: 'Gagal', rc: '44', message: 'Saldo tidak cukup' } });
+    const sig = createHmac('sha1', 'digi-secret').update(raw, 'utf8').digest('hex');
+    const hook = await fetch(`http://127.0.0.1:${server.address().port}/api/webhooks/digiflazz`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-digiflazz-event': 'update', 'x-hub-signature': `sha1=${sig}` }, body: raw,
+    });
+    assert.equal(hook.status, 200);
+    assert.equal(scheduledRetry, false);
+    assert.match(telegramText, /Saldo Digiflazz tidak cukup/);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
