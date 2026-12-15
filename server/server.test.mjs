@@ -2668,3 +2668,40 @@ test('rc=44 saldo Digiflazz tidak cukup tidak dijadwalkan auto-retry dan langsun
     assert.match(telegramText, /Saldo Digiflazz tidak cukup/);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
+
+test('checkout menolak guest dan membatasi produk once_per_account serta new_buyers_only per akun dan ID tujuan', async () => {
+  let productRow = { id: 'wdp1', name: 'WDP', price: 29000, digi_sku: 'WDP1', customer_format: 'ml_concat', gangguan: false, game: 'MOBILE LEGENDS', allow_voucher: false, once_per_account: true, new_buyers_only: false, category: 'Games', admin_cost: 29850, admin: false };
+  let hasPriorOrder = true;
+  const pool = {
+    async query(sql) {
+      if (sql.includes('FROM products WHERE id = $1')) return { rows: [productRow] };
+      if (sql.includes('SELECT 1 FROM orders WHERE')) return { rows: hasPriorOrder ? [{ '?column?': 1 }] : [] };
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const server = createServer(createHandler({ pool, env, fetchImpl: withAuth(async () => ({ ok: true, json: async () => ({}) })) })).listen(portAman(), '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const guestRes = await fetch(`${base}/api/checkout`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ productId: 'wdp1', userId: '12345', zoneId: '100', paymentMethod: 'qris', contactEmail: 'a@b.com' }),
+    });
+    assert.equal(guestRes.status, 401);
+
+    const onceRes = await fetch(`${base}/api/checkout`, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ productId: 'wdp1', userId: '12345', zoneId: '100', paymentMethod: 'qris' }),
+    });
+    assert.equal(onceRes.status, 400);
+    assert.match((await onceRes.json()).error, /1x transaksi per akun/);
+
+    productRow = { ...productRow, once_per_account: false, new_buyers_only: true };
+    const newBuyerRes = await fetch(`${base}/api/checkout`, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ productId: 'wdp1', userId: '12345', zoneId: '100', paymentMethod: 'qris' }),
+    });
+    assert.equal(newBuyerRes.status, 400);
+    assert.match((await newBuyerRes.json()).error, /khusus untuk pembeli baru/);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
