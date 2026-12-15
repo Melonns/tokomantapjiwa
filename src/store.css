@@ -534,3 +534,11 @@
 .voucher-tag.is-active{border-color:#8aa985;background:#141d10;color:var(--lime)}
 .toast-close{min-width:44px;min-height:44px;display:grid;place-items:center;margin:-8px -8px -8px auto}
 @media(min-width:831px){.summary{position:sticky;top:116px}}
+.promo-timer{margin-top:10px;display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:var(--r-pill);border:1px solid rgba(198,230,67,.35);background:#0e1710;font-size:.78rem;color:var(--muted)}
+.promo-timer strong{color:var(--lime);font-variant-numeric:tabular-nums;letter-spacing:.03em}
+.promo-timer-dot{width:6px;height:6px;border-radius:50%;background:var(--lime)}
+.price-promo-row{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;margin-top:8px;padding-top:8px;border-top:1px solid var(--line)}
+.price-promo-field{display:flex;flex-direction:column;gap:4px;flex:1 1 200px;font-size:.78rem;color:var(--muted)}
+.price-promo-field input[type="datetime-local"]{width:100%;min-height:40px;padding:8px 10px;border:1px solid #849e80;border-radius:var(--r-tile);background:#0e1610;color:var(--text);font:inherit;font-size:.88rem;color-scheme:dark}
+.price-promo-field input[type="datetime-local"]:focus-visible{outline:2px solid var(--lime);outline-offset:1px;border-color:var(--lime)}
+.price-promo-presets{display:flex;flex-wrap:wrap;gap:6px}
