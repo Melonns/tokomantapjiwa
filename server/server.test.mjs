@@ -2705,3 +2705,36 @@ test('checkout menolak guest dan membatasi produk once_per_account serta new_buy
     assert.match((await newBuyerRes.json()).error, /khusus untuk pembeli baru/);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
+
+test('promo produk otomatis kembali ke harga coret setelah promo_ends_at kedaluwarsa', async () => {
+  const past = new Date(Date.now() - 60_000).toISOString();
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+  const pool = {
+    async query(sql) {
+      if (sql.includes('FROM products p')) {
+        return {
+          rows: [
+            { id: 'wdp_exp', name: 'WDP Exp', game: 'MOBILE LEGENDS', price: 29000, originalPrice: 32600, promo_ends_at: past, allowVoucher: false, oncePerAccount: false, newBuyersOnly: false, format: 'ml_concat', gangguan: false, category: 'Games', admin_cost: 29850, admin: false },
+            { id: 'wdp_live', name: 'WDP Live', game: 'MOBILE LEGENDS', price: 29000, originalPrice: 32600, promo_ends_at: future, allowVoucher: false, oncePerAccount: false, newBuyersOnly: false, format: 'ml_concat', gangguan: false, category: 'Games', admin_cost: 29850, admin: false },
+          ],
+        };
+      }
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const server = createServer(createHandler({ pool, env, fetchImpl: withAuth(async () => ({ ok: true, json: async () => ({}) })) })).listen(portAman(), '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/products`);
+    assert.equal(res.status, 200);
+    const { products } = await res.json();
+    const exp = products.find(p => p.id === 'wdp_exp');
+    const live = products.find(p => p.id === 'wdp_live');
+    assert.equal(exp.price, 32600);
+    assert.equal(exp.originalPrice, undefined);
+    assert.equal(exp.promoEndsAt, undefined);
+    assert.equal(live.price, 29000);
+    assert.equal(live.originalPrice, 32600);
+    assert.ok(live.promoEndsAt);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
