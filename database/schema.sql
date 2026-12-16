@@ -233,3 +233,15 @@ ALTER TABLE refund_events ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON refund_events FROM anon, authenticated;
 ALTER TABLE order_ratings ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON order_ratings FROM anon, authenticated;
+
+-- Logo merek kustom atau hasil sinkron resmi lintas kategori (disimpan sebagai bytea < 512 KB).
+CREATE TABLE IF NOT EXISTS brand_logos (
+  brand_key text PRIMARY KEY CHECK (length(brand_key) BETWEEN 1 AND 80),
+  slug text NOT NULL UNIQUE CHECK (slug ~ '^[a-z0-9-]{1,80}$'),
+  content_type text NOT NULL CHECK (content_type IN ('image/jpeg', 'image/png', 'image/webp')),
+  image_data bytea NOT NULL CHECK (octet_length(image_data) BETWEEN 100 AND 512000),
+  source text NOT NULL DEFAULT 'upload' CHECK (source IN ('upload', 'appstore')),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE brand_logos ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON brand_logos FROM anon, authenticated;

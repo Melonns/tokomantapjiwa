@@ -3,7 +3,7 @@
 const POLA = [
   [/weekly\s*diamond\s*pass/i, 'Weekly Diamond Pass'],
   [/twilight\s*pass/i, 'Twilight Pass'],
-  [/starlight/i, 'Starlight'],
+  [/star(?:t)?light/i, 'Starlight'],
   [/first\s*top\s*up/i, 'First Top Up'],
   [/bundle/i, 'Bundle'],
   [/cek\s*(username|id|nickname)/i, 'Cek ID'],
@@ -21,7 +21,7 @@ export function productKind(name) {
 
 // Nama kartu nominal dipangkas dari nama brand karena brand sudah tertulis di atas kartu.
 export function namaSingkat(item) {
-  const nama = String(item?.name || '').replace(/\s+/g, ' ').trim()
+  const nama = String(item?.name || '').replace(/\s+/g, ' ').replace(/\bstartlight\b/gi, 'Starlight').trim()
   const game = String(item?.game || '').replace(/\s+/g, ' ').trim()
   if (!nama || !game) return nama
   const buang = (potong) => nama.slice(potong).replace(/^[\s:|-]+/, '').trim()

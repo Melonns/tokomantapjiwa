@@ -6,7 +6,7 @@ import { checkGames, checkableGame, checkReady, checkReport, checkRequest, check
 import { suggestPrice, voucherDiscount } from '../src/pricing.mjs';
 import { mailReady, orderEmail, sendOrderEmail } from './mail.mjs';
 import { clientIp, createRateLimiter } from './ratelimit.mjs';
-import { refreshGameIcons } from './game-icons.mjs';
+import { detectImageType, refreshCatalogBrandIcons, refreshGameIcons } from './game-icons.mjs';
 
 const idPattern = /^[a-f\d]{8}-[a-f\d]{4}-[1-8][a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
 const guestTokenHash = (raw) => {
@@ -146,14 +146,29 @@ function sendXml(res, status, value) {
   res.end(value);
 }
 
-async function readJson(req) {
+async function readJson(req, maxBytes = 8192) {
   if (!req.headers['content-type']?.toLowerCase().startsWith('application/json')) throw error(415, 'Gunakan JSON.');
   let text = '';
   for await (const chunk of req) {
     text += chunk;
-    if (text.length > 8192) throw error(413, 'Data terlalu besar.');
+    if (text.length > maxBytes) throw error(413, 'Data terlalu besar.');
   }
   try { return JSON.parse(text); } catch { throw error(400, 'JSON tidak valid.'); }
+}
+
+async function loadBrandLogoMap(pool) {
+  try {
+    const { rows } = await pool.query('SELECT brand_key, slug, source, EXTRACT(EPOCH FROM updated_at)::bigint AS v FROM brand_logos');
+    const map = {};
+    for (const row of rows) {
+      const key = String(row.brand_key || '').trim().toLowerCase();
+      if (!key || !row.slug) continue;
+      map[key] = { src: `/api/brand-logos/${row.slug}?v=${row.v || 1}`, slug: row.slug, source: row.source || 'upload' };
+    }
+    return map;
+  } catch {
+    return {};
+  }
 }
 
 async function externalJson(fetchImpl, url, options) {
@@ -744,6 +759,25 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
           return send(res, 503, { ok: false, db: 'error' });
         }
       }
+      if (req.method === 'GET' && path.startsWith('/api/brand-logos/')) {
+        const slug = path.slice('/api/brand-logos/'.length);
+        if (!/^[a-z0-9-]{1,80}$/.test(slug)) return send(res, 404, { error: 'Logo tidak ditemukan.' });
+        try {
+          const { rows } = await pool.query('SELECT content_type, image_data FROM brand_logos WHERE slug = $1 LIMIT 1', [slug]);
+          if (!rows.length || !rows[0].image_data) return send(res, 404, { error: 'Logo tidak ditemukan.' });
+          const buf = Buffer.isBuffer(rows[0].image_data) ? rows[0].image_data : Buffer.from(rows[0].image_data);
+          res.writeHead(200, {
+            'content-type': rows[0].content_type || 'image/webp',
+            'content-length': buf.length,
+            'cache-control': 'public, max-age=86400',
+            'x-content-type-options': 'nosniff',
+          });
+          return res.end(buf);
+        } catch (err) {
+          if (err?.code === '42P01') return send(res, 404, { error: 'Logo tidak ditemukan.' });
+          throw err;
+        }
+      }
       if (req.method === 'GET' && path === '/api/products') {
         // ponytail: katalog tetap publik; token admin hanya dipakai untuk mengembalikan harga modal.
         // ?harga=user hanya mengubah tampilan untuk admin; checkout tetap memakai harga modal.
@@ -756,6 +790,7 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
           JOIN supplier_products s ON s.sku = p.id AND s.synced_at = (SELECT max(synced_at) FROM supplier_products)
           WHERE p.enabled = true AND s.category <> '' ORDER BY p.game, p.id`, [ownerId]);
         const userView = new URL(req.url, 'http://localhost').searchParams.get('harga') === 'user';
+        const brandLogos = await loadBrandLogoMap(pool);
         return send(res, 200, {
           products: rows.map(({ gangguan, admin, admin_cost, originalPrice, promo_ends_at, allowVoucher, oncePerAccount, newBuyersOnly, ...p }) => {
             const pricing = effectiveProductPricing({ price: p.price, original_price: originalPrice, promo_ends_at });
@@ -771,7 +806,8 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
             };
           }),
           checkoutAvailable: checkoutReady(env), checkAvailable: checkReady(env),
-          ...(paymentProvider(env) === 'sumopod' ? { paymentProvider: 'sumopod' } : {})
+          ...(paymentProvider(env) === 'sumopod' ? { paymentProvider: 'sumopod' } : {}),
+          ...(Object.keys(brandLogos).length ? { brandLogos } : {}),
         });
       }
       // ponytail: kontak dukungan dibaca dari env agar dapat diganti tanpa menyentuh kode.
@@ -843,6 +879,16 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         const { rows } = await pool.query('SELECT id, status, product_name AS "productName", price, owner_id AS "ownerId", created_at AS "createdAt", contact_phone AS "contactPhone", COALESCE(contact_email, (SELECT email FROM auth.users WHERE id = orders.owner_id)) AS "contactEmail" FROM orders ORDER BY created_at DESC, id DESC LIMIT 100');
         return send(res, 200, { orders: rows });
       }
+      if (req.method === 'GET' && /^\/api\/admin\/orders\/[^/]+$/.test(path)) {
+        const adminId = await authenticatedAdmin(req, pool, fetchImpl, env);
+        const id = path.slice('/api/admin/orders/'.length);
+        if (!idPattern.test(id)) throw error(404, 'Pesanan tidak ditemukan.');
+        const { rows } = await pool.query(`SELECT id, owner_id AS "ownerId", status, product_name AS "productName", price, discount, voucher_code AS "voucherCode", user_id AS "userId", zone_id AS "zoneId", fulfillment_sn AS "sn", fulfillment_note AS "fulfillmentNote", refund_note AS "refundNote", refunded_at AS "refundedAt", digi_next_retry_at AS "digiNextRetryAt", ${PAYMENT_DETAIL_COLUMNS}, (SELECT score FROM order_ratings WHERE order_id = orders.id) AS "ratingScore", (SELECT note FROM order_ratings WHERE order_id = orders.id) AS "ratingNote" FROM orders WHERE id = $1`, [id]);
+        if (!rows[0]) throw error(404, 'Pesanan tidak ditemukan.');
+        const readOnly = rows[0].ownerId !== adminId;
+        const order = await reconcilePending(pool, fetchImpl, env, rows[0]);
+        return send(res, 200, { order: { ...order, ownerId: undefined, digiNextRetryAt: undefined, readOnly } });
+      }
       if (req.method === 'POST' && /^\/api\/admin\/orders\/[^/]+\/retry-fulfillment$/.test(path)) {
         await authenticatedAdmin(req, pool, fetchImpl, env);
         const id = path.split('/')[4];
@@ -880,7 +926,8 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
             priceMode: row?.price_mode === 'manual' ? 'manual' : 'auto',
           };
         });
-        return send(res, 200, { products, catalogFetchedAt: syncedAt ? syncedAt.toISOString() : null, catalogStale: !syncedAt || Date.now() - syncedAt.getTime() > 10 * 60 * 1000 });
+        const brandLogos = await loadBrandLogoMap(pool);
+        return send(res, 200, { products, catalogFetchedAt: syncedAt ? syncedAt.toISOString() : null, catalogStale: !syncedAt || Date.now() - syncedAt.getTime() > 6 * 60 * 60 * 1000, brandLogos });
       }
       if (req.method === 'POST' && path === '/api/admin/supplier-products/sync') {
         await authenticatedAdmin(req, pool, fetchImpl, env);
@@ -901,7 +948,52 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
       if (req.method === 'POST' && path === '/api/admin/game-icons/refresh') {
         await authenticatedAdmin(req, pool, fetchImpl, env);
         const icons = await refreshGameIcons({ fetchImpl, folders: ['public/logo/game', 'dist/logo/game'] });
-        return send(res, 200, { ok: icons.every((item) => item.ok), icons });
+        let activeBrands = [];
+        try {
+          const { rows } = await pool.query(`SELECT DISTINCT game FROM supplier_products WHERE ${supplierRowWhere}`);
+          activeBrands = rows.map((r) => r.game).filter(Boolean);
+        } catch {}
+        const brandIcons = await refreshCatalogBrandIcons({ pool, fetchImpl, activeBrands });
+        const allIcons = [...icons, ...brandIcons];
+        const brandLogos = await loadBrandLogoMap(pool);
+        return send(res, 200, { ok: allIcons.every((item) => item.ok), icons: allIcons, brandLogos });
+      }
+      if (req.method === 'PUT' && path === '/api/admin/brand-logos') {
+        await authenticatedAdmin(req, pool, fetchImpl, env);
+        let body;
+        try { body = await readJson(req, 65536); } catch (err) { throw err.status ? err : error(400, err.message); }
+        const brand = String(body?.brand || '').trim();
+        if (!brand || brand.length > 80) throw error(400, 'Nama merek tidak valid.');
+        const brandKey = brand.toLowerCase();
+        const slug = brandKey.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 80);
+        if (!slug) throw error(400, 'Slug merek tidak valid.');
+        const match = String(body?.dataUrl || '').match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
+        if (!match) throw error(400, 'Format gambar harus JPEG, PNG, atau WebP.');
+        const buf = Buffer.from(match[2], 'base64');
+        if (buf.length < 100 || buf.length > 48000) throw error(400, 'Ukuran gambar harus antara 100 byte dan 48 KB.');
+        const detected = detectImageType(buf);
+        if (!detected || detected !== match[1]) throw error(400, 'Isi berkas bukan gambar yang valid.');
+        const { rows } = await pool.query(
+          `INSERT INTO brand_logos (brand_key, slug, content_type, image_data, source, updated_at)
+           VALUES ($1, $2, $3, $4, 'upload', now())
+           ON CONFLICT (brand_key) DO UPDATE SET
+             slug = EXCLUDED.slug,
+             content_type = EXCLUDED.content_type,
+             image_data = EXCLUDED.image_data,
+             source = 'upload',
+             updated_at = now()
+           RETURNING EXTRACT(EPOCH FROM updated_at)::bigint AS v`,
+          [brandKey, slug, detected, buf]
+        );
+        const v = rows[0]?.v || Math.floor(Date.now() / 1000);
+        return send(res, 200, { ok: true, brandKey, slug, src: `/api/brand-logos/${slug}?v=${v}`, source: 'upload' });
+      }
+      if (req.method === 'DELETE' && path.startsWith('/api/admin/brand-logos/')) {
+        await authenticatedAdmin(req, pool, fetchImpl, env);
+        const slug = path.slice('/api/admin/brand-logos/'.length);
+        if (!/^[a-z0-9-]{1,80}$/.test(slug)) throw error(400, 'Slug logo tidak valid.');
+        await pool.query('DELETE FROM brand_logos WHERE slug = $1', [slug]);
+        return send(res, 200, { ok: true, slug });
       }
       if (req.method === 'PUT' && path.startsWith('/api/admin/products/')) {
         const sku = path.slice('/api/admin/products/'.length);

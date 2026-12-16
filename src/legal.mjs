@@ -20,7 +20,7 @@ export const LEGAL_PAGES = {
       {
         title: 'Salah isi ID tujuan',
         danger: true,
-        body: 'Item dikirim ke User ID atau ID tujuan yang Anda isi sendiri. Jika ID tersebut salah, pesanan tetap diproses dan item tetap terkirim ke ID itu. Pesanan tidak dapat dibatalkan, ditarik, atau dikembalikan. Periksa kembali ID sebelum membayar, dan gunakan tombol periksa nickname jika tersedia.',
+        body: 'Item dikirim ke User ID atau ID tujuan yang Anda isi sendiri. Jika ID tersebut salah, pesanan tetap diproses dan item tetap terkirim ke ID itu. Pesanan tidak dapat dibatalkan, ditarik, atau dikembalikan. Periksa kembali ID sebelum membayar, dan pastikan nickname yang muncul otomatis sudah sesuai jika tersedia.',
       },
       {
         title: 'Pembayaran',
@@ -118,7 +118,7 @@ export const LEGAL_PAGES = {
         title: 'Cara memesan dalam 4 langkah',
         items: [
           'Pilih layanan dan nominalnya di katalog.',
-          'Isi User ID atau ID tujuan, lalu gunakan tombol periksa nickname jika tersedia.',
+          'Isi User ID atau ID tujuan, lalu pastikan nickname yang muncul otomatis sudah sesuai jika tersedia.',
           'Pilih metode pembayaran dan selesaikan pembayarannya.',
           'Item masuk otomatis. Status dan struk tersedia di menu Akun, serta email pada setiap perubahan status.',
         ],

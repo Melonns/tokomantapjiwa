@@ -14,7 +14,7 @@ const LOGOS = {
   'genshin impact': ikon('/logo/game/genshin-impact.jpg'),
   'honkai star rail': ikon('/logo/game/honkai-star-rail.jpg'),
   'speed drifters': ikon('/logo/game/speed-drifters.jpg'),
-  valorant: berwarna('/logo/valorant.svg'),
+  valorant: { src: '/logo/valorant.svg', bg: 'linear-gradient(135deg,#1f2630,#11161d)', invert: false },
   'steam wallet': ikon('/logo/steam-wallet.svg'),
   steam: ikon('/logo/steam-wallet.svg'),
   playstation: ikon('/logo/playstation-wallet.svg'),
@@ -36,12 +36,42 @@ const LOGOS = {
   pertamina: berwarna('/logo/pertamina.svg'),
 }
 
-export function brandLogo(name) {
+let CUSTOM_LOGOS = {}
+
+export function setCustomBrandLogos(map) {
+  const next = {}
+  if (map && typeof map === 'object') {
+    for (const [key, val] of Object.entries(map)) {
+      const k = String(key || '').trim().toLowerCase()
+      if (!k) continue
+      const src = typeof val === 'string' ? val : val?.src
+      if (!src) continue
+      next[k] = {
+        src,
+        bg: TERANG,
+        invert: false,
+        cover: true,
+        custom: true,
+        slug: typeof val === 'object' ? val?.slug : undefined,
+        source: typeof val === 'object' ? val?.source : undefined,
+      }
+    }
+  }
+  CUSTOM_LOGOS = next
+}
+
+function cariKunci(peta, name) {
   const kunci = String(name || '').trim().toLowerCase()
   if (!kunci) return null
-  if (LOGOS[kunci]) return LOGOS[kunci]
-  const cocok = Object.keys(LOGOS).find((k) => kunci.startsWith(k))
-  return cocok ? LOGOS[cocok] : null
+  if (peta[kunci]) return peta[kunci]
+  const cocok = Object.keys(peta)
+    .sort((a, b) => b.length - a.length)
+    .find((k) => kunci.startsWith(k) && /^[\s(\-\/]/.test(kunci.slice(k.length)))
+  return cocok ? peta[cocok] : null
+}
+
+export function brandLogo(name) {
+  return cariKunci(CUSTOM_LOGOS, name) || cariKunci(LOGOS, name)
 }
 
 // Warna merek dipakai sebagai cahaya latar kartu poster, supaya kartu tidak tampak gelap mati
@@ -75,11 +105,7 @@ const WARNA = {
 }
 
 export function brandWarna(name) {
-  const kunci = String(name || '').trim().toLowerCase()
-  if (!kunci) return null
-  if (WARNA[kunci]) return WARNA[kunci]
-  const cocok = Object.keys(WARNA).find((k) => kunci.startsWith(k))
-  return cocok ? WARNA[cocok] : null
+  return cariKunci(WARNA, name)
 }
 
 // Campur warna merek dengan hitam kehijauan supaya jadi cahaya latar yang teduh.

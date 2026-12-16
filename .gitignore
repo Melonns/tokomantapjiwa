@@ -5,3 +5,8 @@ dist/
 node_modules/
 *.crt
 backup/
+
+# skills:start
+/.agents/skills/accessibility
+/.agents/skills/web-quality-audit
+# skills:end

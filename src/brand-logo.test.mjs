@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import test from 'node:test'
-import { brandLogo } from './brand-logo.mjs'
+import { brandLogo, setCustomBrandLogos } from './brand-logo.mjs'
 
 test('merek yang punya logo mengembalikan berkas gambar', () => {
   assert.equal(brandLogo('MOBILE LEGENDS').src, '/logo/game/mobile-legends.jpg')
@@ -23,6 +23,10 @@ test('merek yang punya logo mengembalikan berkas gambar', () => {
   assert.equal(brandLogo('Pertamina Gas').src, '/logo/pertamina.svg')
   assert.equal(brandLogo('  telkomsel  ').src, '/logo/telkomsel.svg')
   assert.equal(brandLogo('Merek Tanpa Logo'), null)
+  assert.equal(brandLogo('Danamon'), null)
+  assert.equal(brandLogo('OVOBET'), null)
+  assert.equal(brandLogo('PLNT'), null)
+  assert.equal(brandLogo('XLA'), null)
   assert.equal(brandLogo(''), null)
   assert.equal(brandLogo(null), null)
 })
@@ -47,6 +51,23 @@ test('setiap logo yang dirujuk benar-benar ada dan berkasnya sehat', () => {
       assert.ok(buf.length > 20000, `${logo.src} terlalu kecil`)
     }
   }
+})
+
+test('setCustomBrandLogos menimpa logo bawaan dan memetakan merek baru lintas kategori', () => {
+  try {
+    setCustomBrandLogos({
+      netflix: { src: '/api/brand-logos/netflix?v=1', slug: 'netflix', source: 'upload' },
+      dana: { src: '/api/brand-logos/dana?v=2', slug: 'dana', source: 'upload' },
+    })
+    assert.equal(brandLogo('Netflix').src, '/api/brand-logos/netflix?v=1')
+    assert.equal(brandLogo('Netflix').custom, true)
+    assert.equal(brandLogo('DANA').src, '/api/brand-logos/dana?v=2')
+    assert.equal(brandLogo('Danamon'), null)
+  } finally {
+    setCustomBrandLogos({})
+  }
+  assert.equal(brandLogo('DANA').src, '/logo/dana.svg')
+  assert.equal(brandLogo('Netflix'), null)
 })
 
 

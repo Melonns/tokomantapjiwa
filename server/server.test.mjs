@@ -2817,3 +2817,91 @@ test('GET /api/orders/saved-targets mengembalikan riwayat ID tujuan milik akun y
     assert.deepEqual(body.targets, [{ userId: '78621695', zoneId: '2153', nickname: 'MelonPlayer' }]);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
+
+test('GET /api/admin/orders/:id mengizinkan admin melihat invoice pesanan pembeli lain dan menolak non-admin', async () => {
+  const id = '11111111-1111-4111-8111-111111111111';
+  let isAdmin = false;
+  const pool = {
+    async query(sql, params) {
+      if (sql.startsWith('SELECT user_id FROM admin_users')) return { rows: isAdmin ? [{ user_id: ownerId }] : [] };
+      if (sql.includes('FROM orders WHERE id = $1')) {
+        assert.equal(params[0], id);
+        return { rows: [{ id, ownerId: '33333333-3333-4333-8333-333333333333', status: 'fulfilled', productName: 'Weekly Diamond Pass', price: 30500, discount: 0, voucherCode: null, userId: '78621695', zoneId: '2153', sn: 'SN123', fulfillmentNote: null, refundNote: null, refundedAt: null, digiNextRetryAt: null, paymentChannel: 'qris', paymentDetail: null, paymentExpiresAt: null, paidAt: null, createdAt: new Date().toISOString(), ratingScore: null, ratingNote: null }] };
+      }
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const server = createServer(createHandler({ pool, env, fetchImpl: withAuth(async () => ({ ok: true, json: async () => ({}) })) })).listen(portAman(), '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const forbidden = await fetch(`${base}/api/admin/orders/${id}`, { headers: authHeaders });
+    assert.equal(forbidden.status, 403);
+    isAdmin = true;
+    const allowed = await fetch(`${base}/api/admin/orders/${id}`, { headers: authHeaders });
+    assert.equal(allowed.status, 200);
+    const body = await allowed.json();
+    assert.equal(body.order.id, id);
+    assert.equal(body.order.productName, 'Weekly Diamond Pass');
+    assert.equal(body.order.readOnly, true);
+    assert.equal(body.order.ownerId, undefined);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test('admin dapat mengunggah, membaca publik, dan menghapus logo merek lintas kategori', async () => {
+  let isAdmin = false;
+  const savedLogos = new Map();
+  const pool = {
+    async query(sql, params) {
+      if (sql.includes('FROM admin_users')) return { rows: isAdmin ? [{ '?column?': 1 }] : [] };
+      if (sql.includes('INSERT INTO brand_logos')) {
+        const [brandKey, slug, contentType, buf] = params;
+        savedLogos.set(slug, { brand_key: brandKey, slug, content_type: contentType, image_data: buf, source: 'upload', v: 100 });
+        return { rows: [{ v: 100 }] };
+      }
+      if (sql.includes('SELECT content_type, image_data FROM brand_logos')) {
+        const row = savedLogos.get(params[0]);
+        return { rows: row ? [row] : [] };
+      }
+      if (sql.includes('DELETE FROM brand_logos')) {
+        savedLogos.delete(params[0]);
+        return { rows: [] };
+      }
+      return { rows: [] };
+    },
+  };
+  const fetchImpl = async () => ({ ok: true, json: async () => ({ id: '22222222-2222-4222-8222-222222222222', email: 'admin@example.com' }) });
+  const server = createServer({ pool, fetchImpl, env: { ...env } });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const authHeaders = { authorization: 'Bearer valid-token', 'content-type': 'application/json' };
+  const pngPayload = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(150, 1)]);
+  const dataUrl = `data:image/png;base64,${pngPayload.toString('base64')}`;
+
+  try {
+    const forbidden = await fetch(`${base}/api/admin/brand-logos`, { method: 'PUT', headers: authHeaders, body: JSON.stringify({ brand: 'Netflix', dataUrl }) });
+    assert.equal(forbidden.status, 403);
+
+    isAdmin = true;
+    const badSvg = await fetch(`${base}/api/admin/brand-logos`, { method: 'PUT', headers: authHeaders, body: JSON.stringify({ brand: 'Netflix', dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' }) });
+    assert.equal(badSvg.status, 400);
+
+    const uploaded = await fetch(`${base}/api/admin/brand-logos`, { method: 'PUT', headers: authHeaders, body: JSON.stringify({ brand: 'Netflix', dataUrl }) });
+    assert.equal(uploaded.status, 200);
+    const upBody = await uploaded.json();
+    assert.equal(upBody.brandKey, 'netflix');
+    assert.equal(upBody.slug, 'netflix');
+    assert.match(upBody.src, /^\/api\/brand-logos\/netflix\?v=/);
+
+    const publicGet = await fetch(`${base}/api/brand-logos/netflix`);
+    assert.equal(publicGet.status, 200);
+    assert.equal(publicGet.headers.get('content-type'), 'image/png');
+    assert.equal(publicGet.headers.get('x-content-type-options'), 'nosniff');
+
+    const deleted = await fetch(`${base}/api/admin/brand-logos/netflix`, { method: 'DELETE', headers: { authorization: 'Bearer valid-token' } });
+    assert.equal(deleted.status, 200);
+
+    const afterDelete = await fetch(`${base}/api/brand-logos/netflix`);
+    assert.equal(afterDelete.status, 404);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});

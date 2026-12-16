@@ -57,7 +57,7 @@ test('kontak pesanan tampil di daftar transaksi admin', () => {
 })
 
 test('radius memakai skala tetap, bukan nilai acak', () => {
-  assert.match(css, /--r-pill:999px;--r-card:22px;--r-tile:14px;--r-round:50%/)
+  assert.match(css, /--r-pill:999px;--r-card:16px;--r-tile:10px;--r-round:50%/)
   assert.equal(/border-radius:\s*(5|6|8|9|10|12|14|16|18)px/.test(css), false, 'radius harus memakai token var(--r-*), bukan piksel acak')
   assert.match(css, /\.home-search input\{[^}]*border-radius:var\(--r-pill\)/)
   assert.match(css, /\.game-card\{[^}]*border-radius:var\(--r-card\)/)
