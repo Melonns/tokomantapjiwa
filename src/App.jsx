@@ -617,7 +617,16 @@ function App() {
     setContactPhone((current) => current || profilPhone)
   }, [session])
   const [savedTargets, setSavedTargets] = useState([])
-  const savedTargetGame = products.find((item) => item.id === checkoutId)?.game || ''
+  const [savedTargetsOpen, setSavedTargetsOpen] = useState(false)
+  const savedTargetGame = (view === 'checkout' ? products.find((item) => item.id === checkoutId)?.game : view === 'game' ? game : '') || ''
+  const targetQuery = userId.trim().toLowerCase()
+  const filteredSavedTargets = targetQuery
+    ? savedTargets.filter((item) =>
+        item.userId.toLowerCase().includes(targetQuery) ||
+        (item.zoneId || '').toLowerCase().includes(targetQuery) ||
+        (item.nickname || '').toLowerCase().includes(targetQuery)
+      )
+    : savedTargets
   useEffect(() => {
     if (!session?.access_token || !savedTargetGame) { setSavedTargets([]); return }
     let active = true
@@ -2354,11 +2363,7 @@ const games = [...new Set(products.map((item) => item.game).filter(Boolean))]
               <ol className="order-steps">
                 <li className="order-step">
                   <div className="order-step-head"><span className="step-badge" aria-hidden="true">1</span><h3>{orderType.targetTitle}</h3></div>
-                  <div className="field-row"><label>{orderFormat === 'riot' ? 'Riot ID' : orderType.targetLabel} <input value={userId} onChange={(event) => setUserId(event.target.value)} required maxLength={orderFormat === 'riot' ? '40' : '32'} inputMode={orderFormat === 'riot' ? 'text' : 'numeric'} pattern={orderFormat === 'riot' ? '[A-Za-z0-9# ._-]+' : '[0-9]+'} placeholder={orderFormat === 'riot' ? 'Nama#1234' : orderType.targetPlaceholder} autoComplete="off" /></label>{orderFormat === 'ml_concat' && <label>Zone ID <input value={zoneId} onChange={(event) => setZoneId(event.target.value)} required maxLength="20" inputMode="numeric" pattern="[0-9]+" placeholder="Zone ID" autoComplete="off" /></label>}{orderFormat === 'uid_server' && <div className="field-block"><span className="field-block-label">Server</span><PilihanServer nilai={zoneId} onPilih={setZoneId} /></div>}</div>
-                  {savedTargets.length > 0 && <div className="saved-targets" aria-label="ID yang pernah dipakai">
-                    <span className="saved-targets-label">Pernah dipakai:</span>
-                    <div className="saved-targets-list">{savedTargets.map((item) => <button key={`${item.userId}|${item.zoneId}`} type="button" className="saved-target-chip" onClick={() => { setUserId(item.userId); setZoneId(item.zoneId || '') }}><span>{item.userId}{item.zoneId ? ` (${item.zoneId})` : ''}</span>{item.nickname && <small>{item.nickname}</small>}</button>)}</div>
-                  </div>}
+                  <div className="field-row"><div className="saved-target-field"><label>{orderFormat === 'riot' ? 'Riot ID' : orderType.targetLabel} <input value={userId} onFocus={() => setSavedTargetsOpen(true)} onClick={() => setSavedTargetsOpen(true)} onBlur={() => setSavedTargetsOpen(false)} onKeyDown={(event) => { if (event.key === 'Escape') setSavedTargetsOpen(false) }} onChange={(event) => { setUserId(event.target.value); setSavedTargetsOpen(true) }} required maxLength={orderFormat === 'riot' ? '40' : '32'} inputMode={orderFormat === 'riot' ? 'text' : 'numeric'} pattern={orderFormat === 'riot' ? '[A-Za-z0-9# ._-]+' : '[0-9]+'} placeholder={orderFormat === 'riot' ? 'Nama#1234' : orderType.targetPlaceholder} autoComplete="off" /></label>{savedTargetsOpen && filteredSavedTargets.length > 0 && <ul className="saved-targets-menu" role="listbox" aria-label="ID yang pernah dipakai"><li className="saved-targets-head" aria-hidden="true">Pernah dipakai</li>{filteredSavedTargets.map((item) => <li key={`${item.userId}|${item.zoneId}`}><button type="button" className="saved-target-option" onMouseDown={(event) => event.preventDefault()} onClick={() => { setUserId(item.userId); setZoneId(item.zoneId || ''); setSavedTargetsOpen(false) }}><span className="saved-target-id">{item.userId}{item.zoneId ? ` (${item.zoneId})` : ''}</span>{item.nickname && <small className="saved-target-nick">{item.nickname}</small>}</button></li>)}</ul>}</div>{orderFormat === 'ml_concat' && <label>Zone ID <input value={zoneId} onChange={(event) => setZoneId(event.target.value)} required maxLength="20" inputMode="numeric" pattern="[0-9]+" placeholder="Zone ID" autoComplete="off" /></label>}{orderFormat === 'uid_server' && <div className="field-block"><span className="field-block-label">Server</span><PilihanServer nilai={zoneId} onPilih={setZoneId} /></div>}</div>
                   <p className="field-hint">{orderFormat === 'plain' ? orderType.targetHint : orderFormat === 'ml_concat' ? 'User ID dan Zone ID berupa angka. Jangan memasukkan kata sandi.' : orderFormat === 'riot' ? 'Tulis Riot ID lengkap, contoh: NamaAnda#1234.' : 'Pilih server yang sama dengan akun game. Jangan memasukkan kata sandi.'}</p>
                   {checkProduct && (
                     <div className="check-block" aria-live="polite">
