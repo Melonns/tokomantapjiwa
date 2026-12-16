@@ -73,36 +73,30 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         shell: bash
         run: |
-          node -e '
-          const clean = (v) => String(v || "").trim().replace(/^["'\'']|["'\'']$/g, "").trim();
-          const token = clean(process.env.TELEGRAM_BOT_TOKEN).replace(/^bot/i, "");
-          const chatId = clean(process.env.TELEGRAM_CHAT_ID);
-          if (!token || !chatId) {
-            console.log("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set; skipping Telegram notification.");
-            process.exit(0);
-          }
-          const checks = process.env.CHECKS_RESULT || "unknown";
-          const deploy = process.env.DEPLOY_RESULT || "unknown";
-          const sha = (process.env.COMMIT_SHA || "").slice(0, 7);
-          const msg = (process.env.COMMIT_MSG || "").split(/\r?\n/)[0];
-          const ok = checks === "success" && deploy === "success";
-          const status = ok
-            ? "✅ Deploy Melonbyte BERHASIL"
-            : `❌ CI/CD Melonbyte GAGAL (checks: ${checks}, deploy: ${deploy})`;
-          const text = `${status}\nCommit: ${sha} — ${msg}\nLog: ${process.env.RUN_URL}`;
-          fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
-          }).then(async (res) => {
-            const body = await res.json().catch(() => ({}));
-            if (!res.ok) {
-              console.error(`Telegram HTTP ${res.status}: ${body.description || "unknown error"}`);
-              process.exit(1);
-            }
-            console.log("Telegram notification sent.");
-          }).catch((err) => {
-            console.error("Telegram request error:", err.message || err);
-            process.exit(1);
-          });
-          '
+          TOKEN="$(printf '%s' "${TELEGRAM_BOT_TOKEN:-}" | tr -d '\r\n' | sed -E 's/^[[:space:]"'\'']+|[[:space:]"'\'']+$//g; s/^bot//I')"
+          CHAT_ID="$(printf '%s' "${TELEGRAM_CHAT_ID:-}" | tr -d '\r\n' | sed -E 's/^[[:space:]"'\'']+|[[:space:]"'\'']+$//g')"
+          if [ -z "$TOKEN" ] || [ -z "$CHAT_ID" ]; then
+            echo "TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set; skipping Telegram notification."
+            exit 0
+          fi
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          FIRST_LINE="$(printf '%s' "$COMMIT_MSG" | head -n 1)"
+          if [ "$CHECKS_RESULT" = "success" ] && [ "$DEPLOY_RESULT" = "success" ]; then
+            STATUS="✅ Deploy Melonbyte BERHASIL"
+          else
+            STATUS="❌ CI/CD Melonbyte GAGAL (checks: ${CHECKS_RESULT}, deploy: ${DEPLOY_RESULT})"
+          fi
+          TEXT=$(printf '%s\nCommit: %s — %s\nLog: %s' "$STATUS" "$SHORT_SHA" "$FIRST_LINE" "$RUN_URL")
+          RESP_FILE="$(mktemp)"
+          HTTP_CODE="$(curl -4 -sS --connect-timeout 15 --max-time 30 -o "$RESP_FILE" -w '%{http_code}' \
+            -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${CHAT_ID}" \
+            --data-urlencode "text=${TEXT}" \
+            --data-urlencode "disable_web_page_preview=true")"
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "Telegram HTTP ${HTTP_CODE}: $(cat "$RESP_FILE")"
+            rm -f "$RESP_FILE"
+            exit 1
+          fi
+          rm -f "$RESP_FILE"
+          echo "Telegram notification sent."
