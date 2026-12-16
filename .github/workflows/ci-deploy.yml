@@ -73,19 +73,36 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         shell: bash
         run: |
-          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
-            echo "TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set; skipping Telegram notification."
-            exit 0
-          fi
-          SHORT_SHA="${COMMIT_SHA:0:7}"
-          FIRST_LINE="$(printf '%s' "$COMMIT_MSG" | head -n 1)"
-          if [ "$CHECKS_RESULT" = "success" ] && [ "$DEPLOY_RESULT" = "success" ]; then
-            STATUS="✅ Deploy Melonbyte BERHASIL"
-          else
-            STATUS="❌ CI/CD Melonbyte GAGAL (checks: ${CHECKS_RESULT}, deploy: ${DEPLOY_RESULT})"
-          fi
-          TEXT=$(printf '%s\nCommit: %s — %s\nLog: %s' "$STATUS" "$SHORT_SHA" "$FIRST_LINE" "$RUN_URL")
-          curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
-            --data-urlencode "text=${TEXT}" \
-            --data-urlencode "disable_web_page_preview=true" > /dev/null
+          node -e '
+          const clean = (v) => String(v || "").trim().replace(/^["'\'']|["'\'']$/g, "").trim();
+          const token = clean(process.env.TELEGRAM_BOT_TOKEN).replace(/^bot/i, "");
+          const chatId = clean(process.env.TELEGRAM_CHAT_ID);
+          if (!token || !chatId) {
+            console.log("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set; skipping Telegram notification.");
+            process.exit(0);
+          }
+          const checks = process.env.CHECKS_RESULT || "unknown";
+          const deploy = process.env.DEPLOY_RESULT || "unknown";
+          const sha = (process.env.COMMIT_SHA || "").slice(0, 7);
+          const msg = (process.env.COMMIT_MSG || "").split(/\r?\n/)[0];
+          const ok = checks === "success" && deploy === "success";
+          const status = ok
+            ? "✅ Deploy Melonbyte BERHASIL"
+            : `❌ CI/CD Melonbyte GAGAL (checks: ${checks}, deploy: ${deploy})`;
+          const text = `${status}\nCommit: ${sha} — ${msg}\nLog: ${process.env.RUN_URL}`;
+          fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+          }).then(async (res) => {
+            const body = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              console.error(`Telegram HTTP ${res.status}: ${body.description || "unknown error"}`);
+              process.exit(1);
+            }
+            console.log("Telegram notification sent.");
+          }).catch((err) => {
+            console.error("Telegram request error:", err.message || err);
+            process.exit(1);
+          });
+          '
