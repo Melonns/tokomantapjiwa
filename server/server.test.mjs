@@ -2870,23 +2870,22 @@ test('admin dapat mengunggah, membaca publik, dan menghapus logo merek lintas ka
       return { rows: [] };
     },
   };
-  const fetchImpl = async () => ({ ok: true, json: async () => ({ id: '22222222-2222-4222-8222-222222222222', email: 'admin@example.com' }) });
-  const server = createServer({ pool, fetchImpl, env: { ...env } });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const server = createServer(createHandler({ pool, env, fetchImpl: withAuth(async () => ({ ok: true, json: async () => ({}) })) })).listen(portAman(), '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const authHeaders = { authorization: 'Bearer valid-token', 'content-type': 'application/json' };
+  const jsonAuth = { ...authHeaders, 'content-type': 'application/json' };
   const pngPayload = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(150, 1)]);
   const dataUrl = `data:image/png;base64,${pngPayload.toString('base64')}`;
 
   try {
-    const forbidden = await fetch(`${base}/api/admin/brand-logos`, { method: 'PUT', headers: authHeaders, body: JSON.stringify({ brand: 'Netflix', dataUrl }) });
+    const forbidden = await fetch(`${base}/api/admin/brand-logos`, { method: 'PUT', headers: jsonAuth, body: JSON.stringify({ brand: 'Netflix', dataUrl }) });
     assert.equal(forbidden.status, 403);
 
     isAdmin = true;
-    const badSvg = await fetch(`${base}/api/admin/brand-logos`, { method: 'PUT', headers: authHeaders, body: JSON.stringify({ brand: 'Netflix', dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' }) });
+    const badSvg = await fetch(`${base}/api/admin/brand-logos`, { method: 'PUT', headers: jsonAuth, body: JSON.stringify({ brand: 'Netflix', dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' }) });
     assert.equal(badSvg.status, 400);
 
-    const uploaded = await fetch(`${base}/api/admin/brand-logos`, { method: 'PUT', headers: authHeaders, body: JSON.stringify({ brand: 'Netflix', dataUrl }) });
+    const uploaded = await fetch(`${base}/api/admin/brand-logos`, { method: 'PUT', headers: jsonAuth, body: JSON.stringify({ brand: 'Netflix', dataUrl }) });
     assert.equal(uploaded.status, 200);
     const upBody = await uploaded.json();
     assert.equal(upBody.brandKey, 'netflix');
@@ -2897,11 +2896,15 @@ test('admin dapat mengunggah, membaca publik, dan menghapus logo merek lintas ka
     assert.equal(publicGet.status, 200);
     assert.equal(publicGet.headers.get('content-type'), 'image/png');
     assert.equal(publicGet.headers.get('x-content-type-options'), 'nosniff');
+    await publicGet.arrayBuffer();
 
-    const deleted = await fetch(`${base}/api/admin/brand-logos/netflix`, { method: 'DELETE', headers: { authorization: 'Bearer valid-token' } });
+    const deleted = await fetch(`${base}/api/admin/brand-logos/netflix`, { method: 'DELETE', headers: authHeaders });
     assert.equal(deleted.status, 200);
 
     const afterDelete = await fetch(`${base}/api/brand-logos/netflix`);
     assert.equal(afterDelete.status, 404);
-  } finally { await new Promise(resolve => server.close(resolve)); }
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
+  }
 });
