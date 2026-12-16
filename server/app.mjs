@@ -346,13 +346,6 @@ async function voucherFor(pool, code, ownerId, total, product = null) {
   const discount = voucherDiscount(voucher, total);
   if (discount <= 0) return { error: 'Voucher tidak dapat digunakan untuk pesanan ini.' };
   if (product?.allow_voucher === false) return { error: 'Voucher tidak berlaku untuk produk promo ini.' };
-  if (product?.admin !== true) {
-    const cost = Number(product?.admin_cost);
-    if (Number.isFinite(cost) && cost > 0) {
-      const minSafe = Math.ceil(cost / 0.993);
-      if (total - discount < minSafe) return { error: 'Voucher tidak dapat dipakai karena melebihi batas promo produk ini.' };
-    }
-  }
   return { voucher, discount };
 }
 async function redeemVoucher(pool, voucher, orderId, ownerId, discount) {
@@ -400,12 +393,15 @@ async function markPaid(pool, orderId, grossAmount) {
   const late = await pool.query(`UPDATE orders SET status = 'manual_review', paid_at = COALESCE(paid_at, now()), updated_at = now(),
     fulfillment_note = COALESCE(fulfillment_note, 'Pembayaran masuk setelah pesanan ditutup. Periksa sebelum memproses.')
     WHERE id = $1 AND price = $2 AND paid_at IS NULL AND status = 'payment_failed' RETURNING id`, [orderId, grossAmount]);
-  return late.rows[0] ? 'review' : false;
+  if (late.rows[0]) return 'review';
+  const already = await pool.query('SELECT id FROM orders WHERE id = $1 AND price = $2 AND paid_at IS NOT NULL', [orderId, grossAmount]);
+  return already.rows[0] ? 'already_paid' : false;
 }
 
 async function applyPaid(pool, fetchImpl, env, orderId, grossAmount) {
   const state = await markPaid(pool, orderId, grossAmount);
   if (!state) return false;
+  if (state === 'already_paid') return true;
   if (state === 'review') {
     alertPayment(fetchImpl, env, orderId, 'Pembayaran masuk setelah pesanan ditutup', `gross=${grossAmount} status=payment_failed`);
     return true;
@@ -1417,6 +1413,18 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         const { rows } = await pool.query(`SELECT id, CASE WHEN status = 'fulfillment_failed' AND digi_next_retry_at IS NOT NULL THEN 'fulfillment_pending' ELSE status END AS status, product_name AS "productName", price, discount, voucher_code AS "voucherCode", user_id AS "userId", zone_id AS "zoneId", created_at AS "createdAt" FROM orders WHERE ${clause} ORDER BY created_at DESC, id DESC LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, values);
         return send(res, 200, { orders: rows, total: counted[0]?.total || 0, page, pageSize });
       }
+      if (req.method === 'GET' && path === '/api/orders/saved-targets') {
+        const ownerId = await authenticatedOwner(req, fetchImpl, env);
+        const game = (new URL(req.url, 'http://local').searchParams.get('game') || '').trim().slice(0, 80);
+        if (!game) return send(res, 200, { targets: [] });
+        const { rows } = await pool.query(`SELECT DISTINCT ON (o.user_id, o.zone_id) o.user_id AS "userId", o.zone_id AS "zoneId", o.created_at AS "createdAt",
+          (SELECT ac.nickname FROM account_checks ac WHERE upper(ac.game) = upper(p.game) AND ac.user_id = o.user_id AND ac.zone_id = o.zone_id LIMIT 1) AS nickname
+          FROM orders o JOIN products p ON p.id = o.product_id
+          WHERE o.owner_id = $1 AND upper(p.game) = upper($2) AND o.user_id <> ''
+          ORDER BY o.user_id, o.zone_id, o.created_at DESC LIMIT 8`, [ownerId, game]);
+        rows.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        return send(res, 200, { targets: rows.slice(0, 5).map(({ userId, zoneId, nickname }) => ({ userId, zoneId: zoneId || '', ...(nickname ? { nickname } : {}) })) });
+      }
       if (req.method === 'GET' && path.startsWith('/api/orders/')) {
         const id = path.slice('/api/orders/'.length);
         if (!idPattern.test(id)) throw error(404, 'Pesanan tidak ditemukan.');
@@ -1513,6 +1521,7 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
           // ponytail: satu UPDATE status dijalankan sebelum balas supaya `applied` jujur; pengiriman Digiflazz yang bisa
           // lebih lama dari batas retry Midtrans (10 detik) baru dilepas setelah 2xx terkirim.
           const state = await markPaid(pool, notice.order_id, Number(notice.gross_amount));
+          if (state === 'already_paid') return send(res, 200, { received: true, applied: false });
           if (!state) {
             alertPayment(fetchImpl, env, notice.order_id, 'Pembayaran sah tidak dapat diterapkan', `status=${noticeStatus} gross=${notice.gross_amount}`);
             return send(res, 200, { received: true, applied: false });

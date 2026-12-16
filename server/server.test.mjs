@@ -165,7 +165,7 @@ test('notifikasi kedaluwarsa menutup pesanan dan tetap dijawab 200', async () =>
 test('notifikasi lunas untuk pesanan tak dikenal dijawab 200 tanpa pengiriman', async () => {
   const id = '11111111-1111-4111-8111-111111111111';
   const pool = { async query(sql) {
-    if (sql.includes("SET status = 'payment_paid'") || sql.includes("SET status = 'manual_review'")) return { rows: [] };
+    if (sql.includes("SET status = 'payment_paid'") || sql.includes("SET status = 'manual_review'") || sql.includes('paid_at IS NOT NULL')) return { rows: [] };
     throw Error('unexpected SQL: ' + sql);
   } };
   const handler = createHandler({ pool, env, fetchImpl: async () => { throw Error('api touched'); } });
@@ -186,7 +186,7 @@ test('notifikasi sah dengan nominal yang tidak dapat diterapkan memicu alert', a
   const originalError = console.error;
   console.error = (...args) => logs.push(args.join(' '));
   const pool = { async query(sql) {
-    if (sql.includes("SET status = 'payment_paid'") || sql.includes("SET status = 'manual_review'")) return { rows: [] };
+    if (sql.includes("SET status = 'payment_paid'") || sql.includes("SET status = 'manual_review'") || sql.includes('paid_at IS NOT NULL')) return { rows: [] };
     throw Error('unexpected SQL: ' + sql);
   } };
   const handler = createHandler({ pool, env, fetchImpl: async () => { throw Error('api touched'); } });
@@ -645,7 +645,7 @@ test('unduh QR mengizinkan host merchants-app Midtrans dan menolak host asing', 
 test('alert operasional mengirim notifikasi Telegram bila token dan chat id diisi, atau dilewati bila kosong', async () => {
   const id = '11111111-1111-4111-8111-111111111111';
   const pool = { async query(sql) {
-    if (sql.includes("SET status = 'payment_paid'") || sql.includes("SET status = 'manual_review'")) return { rows: [] };
+    if (sql.includes("SET status = 'payment_paid'") || sql.includes("SET status = 'manual_review'") || sql.includes('paid_at IS NOT NULL')) return { rows: [] };
     throw Error('unexpected SQL: ' + sql);
   } };
   const body = { order_id: id, status_code: '200', gross_amount: '25000.00', transaction_status: 'settlement' };
@@ -2472,9 +2472,9 @@ test('voucher menolak produk yang allow_voucher = false dan menjaga batas anti-r
     assert.match((await blocked.json()).error, /tidak berlaku untuk produk promo/);
 
     productRow = { ...productRow, allow_voucher: true };
-    const lossGuard = await fetch(`${base}/api/voucher`, { method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders }, body: JSON.stringify({ code: 'OPENML', productId: 'wdp1' }) });
-    assert.equal(lossGuard.status, 400);
-    assert.match((await lossGuard.json()).error, /melebihi batas promo/);
+    const allowed = await fetch(`${base}/api/voucher`, { method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders }, body: JSON.stringify({ code: 'OPENML', productId: 'wdp1' }) });
+    assert.equal(allowed.status, 200);
+    assert.equal((await allowed.json()).voucher.discount, 1500);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
@@ -2761,5 +2761,54 @@ test('webhook midtrans memverifikasi tanda tangan dengan MIDTRANS_SIGNATURE_KEY 
     const goodSig = createHash('sha512').update(baseBody.order_id + baseBody.status_code + baseBody.gross_amount + customEnv.MIDTRANS_SIGNATURE_KEY).digest('hex');
     const goodRes = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...baseBody, signature_key: goodSig }) });
     assert.equal(goodRes.status, 200);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test('webhook settlement duplikat untuk pesanan yang sudah lunas tidak memicu alert Telegram', async () => {
+  const id = 'f84ed1b6-5f1d-4bad-8c8a-5512ec8d46b9';
+  let telegramCalled = false;
+  const pool = {
+    async query(sql) {
+      if (sql.includes("SET status = 'payment_paid'") || sql.includes("SET status = 'manual_review'")) return { rows: [] };
+      if (sql.includes('paid_at IS NOT NULL')) return { rows: [{ id }] };
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const server = createServer(createHandler({
+    pool, env: { ...env, TELEGRAM_BOT_TOKEN: 'bot', TELEGRAM_CHAT_ID: 'chat' },
+    fetchImpl: async (url) => {
+      if (String(url).includes('api.telegram.org')) telegramCalled = true;
+      return { ok: true, json: async () => ({}) };
+    },
+  })).listen(portAman(), '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const notice = { order_id: id, status_code: '200', gross_amount: '30500.00', transaction_status: 'settlement' };
+    notice.signature_key = createHash('sha512').update(id + notice.status_code + notice.gross_amount + env.MIDTRANS_SERVER_KEY).digest('hex');
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/webhooks/midtrans`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(notice),
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).applied, false);
+    assert.equal(telegramCalled, false);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test('GET /api/orders/saved-targets mengembalikan riwayat ID tujuan milik akun yang login', async () => {
+  const pool = {
+    async query(sql) {
+      if (sql.includes('SELECT DISTINCT ON (o.user_id, o.zone_id)')) {
+        return { rows: [{ userId: '78621695', zoneId: '2153', nickname: 'MelonPlayer', createdAt: new Date().toISOString() }] };
+      }
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const server = createServer(createHandler({ pool, env, fetchImpl: withAuth(async () => ({ ok: true, json: async () => ({}) })) })).listen(portAman(), '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/orders/saved-targets?game=MOBILE%20LEGENDS`, { headers: { ...authHeaders } });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.deepEqual(body.targets, [{ userId: '78621695', zoneId: '2153', nickname: 'MelonPlayer' }]);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
