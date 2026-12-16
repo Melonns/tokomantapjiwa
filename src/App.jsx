@@ -540,14 +540,15 @@ function App() {
 
   const [promoNow, setPromoNow] = useState(() => Date.now())
   const [savedTargets, setSavedTargets] = useState([])
+  const savedTargetGame = products.find((item) => item.id === checkoutId)?.game || ''
   useEffect(() => {
-    if (!session?.access_token || !selected?.game) { setSavedTargets([]); return }
+    if (!session?.access_token || !savedTargetGame) { setSavedTargets([]); return }
     let active = true
-    authHeaders().then((headers) => request(`/api/orders/saved-targets?game=${encodeURIComponent(selected.game)}`, { headers }))
+    authHeaders().then((headers) => request(`/api/orders/saved-targets?game=${encodeURIComponent(savedTargetGame)}`, { headers }))
       .then((data) => { if (active) setSavedTargets(Array.isArray(data.targets) ? data.targets : []) })
       .catch(() => { if (active) setSavedTargets([]) })
     return () => { active = false }
-  }, [session?.access_token, selected?.game])
+  }, [session?.access_token, savedTargetGame])
   useEffect(() => {
     if (!products.some((item) => Boolean(item.promoEndsAt))) return
     const timer = setInterval(() => setPromoNow(Date.now()), 1000)
