@@ -283,6 +283,7 @@ test('status pull capture tanpa fraud accept tidak memicu pengiriman', async () 
   const pool = { async query(sql) {
     if (sql.includes("SET status = 'payment_paid'")) { paidUpdates++; return { rows: [] }; }
     if (sql.includes("SET status = 'manual_review'")) return { rows: [] };
+    if (sql.includes('paid_at IS NOT NULL')) return { rows: status === 'pending' ? [] : [{ id }] };
     if (sql.includes("status = 'payment_failed'")) { failedUpdates++; return { rows: [] }; }
     if (sql.startsWith('SELECT id, status, product_name')) return { rows: [{ id, status: 'pending', price: 25000 }] };
     throw Error('unexpected SQL: ' + sql);
@@ -302,6 +303,7 @@ test('status pull settlement memulihkan pesanan manual review yang tagihannya se
   const pool = { async query(sql) {
     if (sql.includes("SET status = 'payment_paid'")) { status = 'payment_paid'; return { rows: [{ id, price: 25000 }] }; }
     if (sql.includes("SET status = 'manual_review'")) return { rows: [] };
+    if (sql.includes('paid_at IS NOT NULL')) return { rows: status === 'pending' ? [] : [{ id }] };
     if (sql.includes('digiflazz_claimed_at = now()')) { status = 'fulfillment_pending'; return { rows: [{ id, digi_sku: 'ml10', customer_no: '123100', price: 25000 }] }; }
     if (sql.includes('SET status = $2')) { status = 'fulfilled'; return { rows: [] }; }
     if (sql.startsWith('SELECT id, status, product_name')) return { rows: [{ id, status, price: 25000 }] };
@@ -724,6 +726,7 @@ test('pending Digi response stays pending and duplicate webhook never retries', 
   const pool = { async query(sql) {
     if (sql.includes("SET status = 'payment_paid'")) { if (status === 'pending') status = 'payment_paid'; return { rows: [{ id, price: 25000 }] }; }
     if (sql.includes("SET status = 'manual_review'")) return { rows: [] };
+    if (sql.includes('paid_at IS NOT NULL')) return { rows: status === 'pending' ? [] : [{ id }] };
     if (sql.includes('digiflazz_claimed_at = now()')) {
       if (claimed) return { rows: [] };
       claimed = true; status = 'fulfillment_pending';
@@ -951,6 +954,7 @@ test('duplicate paid notification claims exactly one Digi request', async () => 
   const pool = { async query(sql) {
     if (sql.includes("SET status = 'payment_paid'")) { status = status === 'pending' ? 'payment_paid' : status; return { rows: status === 'payment_paid' ? [{ id, price: 25000 }] : [] }; }
     if (sql.includes("SET status = 'manual_review'")) return { rows: [] };
+    if (sql.includes('paid_at IS NOT NULL')) return { rows: status === 'pending' ? [] : [{ id }] };
     if (sql.includes('digiflazz_claimed_at = now()')) {
       if (status !== 'payment_paid' || claimed) return { rows: [] };
       claimed = true; status = 'fulfillment_pending';
@@ -1654,6 +1658,7 @@ test('receipt read pulls Midtrans status when the webhook never arrived', async 
     if (sql.startsWith('SELECT id, status, product_name')) return { rows: [{ id, status, productName: '10 Diamonds', price: 25000, userId: '123', zoneId: '100' }] };
     if (sql.includes("SET status = 'payment_paid'")) { if (status === 'pending') status = 'payment_paid'; return { rows: [{ id, price: 25000 }] }; }
     if (sql.includes("SET status = 'manual_review'")) return { rows: [] };
+    if (sql.includes('paid_at IS NOT NULL')) return { rows: status === 'pending' ? [] : [{ id }] };
     if (sql.includes('digiflazz_claimed_at = now()')) { status = 'fulfillment_pending'; return { rows: [{ id, digi_sku: 'ml10', customer_no: '123100', price: 25000 }] }; }
     if (sql.includes('SET status = $2')) { status = 'fulfilled'; return { rows: [] }; }
     throw Error('unexpected SQL: ' + sql);
