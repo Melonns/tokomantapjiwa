@@ -882,7 +882,12 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
       const path = new URL(req.url, 'http://localhost').pathname;
       guard(path.startsWith('/api/webhooks/') ? 'webhook' : 'global');
       if ((req.method === 'GET' || req.method === 'HEAD') && path === '/sitemap.xml') {
-        const { rows } = await pool.query("SELECT DISTINCT game FROM products WHERE enabled = true AND game <> '' ORDER BY game");
+        const { rows } = await pool.query(
+          `SELECT DISTINCT p.game FROM products p
+           JOIN supplier_products s ON s.sku = p.digi_sku AND s.synced_at = (SELECT max(synced_at) FROM supplier_products)
+           WHERE p.enabled = true AND p.price > 0 AND p.game <> ''
+           ORDER BY p.game`
+        );
         const pages = ['/', '/katalog', '/syarat', '/privasi', '/kontak', ...rows.map((row) => `/game/${encodeURIComponent(row.game)}`)];
         const xml = `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${pages.map((page) => `<url><loc>${escapeHtml(storeUrl + page)}</loc></url>`).join('')}</urlset>`;
         return sendXml(res, 200, xml);

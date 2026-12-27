@@ -1921,9 +1921,13 @@ test('penilaian hanya diterima untuk pesanan selesai dan dirangkum per layanan',
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
-test('sitemap memuat halaman publik dan semua game aktif', async () => {
+test('sitemap memuat halaman publik dan hanya game dengan produk aktif', async () => {
+  let querySql = '';
   const pool = { async query(sql) {
-    if (sql.startsWith('SELECT DISTINCT game FROM products')) return { rows: [{ game: 'MOBILE LEGENDS' }, { game: 'Free Fire' }] };
+    if (sql.startsWith('SELECT DISTINCT p.game FROM products')) {
+      querySql = sql;
+      return { rows: [{ game: 'MOBILE LEGENDS' }, { game: 'Free Fire' }] };
+    }
     throw Error('unexpected SQL: ' + sql);
   } };
   const handler = createHandler({ pool, env: checkEnv });
@@ -1938,6 +1942,8 @@ test('sitemap memuat halaman publik dan semua game aktif', async () => {
     assert.match(body, /\/game\/MOBILE%20LEGENDS/);
     assert.match(body, /\/game\/Free%20Fire/);
     assert.ok(!body.includes('/admin'));
+    assert.match(querySql, /JOIN supplier_products s ON s\.sku = p\.digi_sku AND s\.synced_at = \(SELECT max\(synced_at\) FROM supplier_products\)/);
+    assert.match(querySql, /p\.enabled = true AND p\.price > 0/);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
