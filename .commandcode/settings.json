@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(curl -sSI https://melonbyte.biz.id/)",
+      "Shell(curl -sSI https://melonbyte.biz.id/sitemap.xml)",
+      "Shell(curl -sS -m 20 -o - -w \\nHTTP %{http_code} time %{time_total}s\\n https://melonbyte.biz.id/game/FREE%20FIRE)",
+      "Shell(curl -sS -m 20 -o - -w \\nHTTP %{http_code} time %{time_total}s\\n https://melonbyte.biz.id/katalog)",
+      "powershell"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  }
+}

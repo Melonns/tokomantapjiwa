@@ -1,4 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { paidStatus, paymentSignature, validateCheckout, verifiedPayment, customerNo as buildCustomerNo } from './core.mjs';
 import { paymentProvider, sumopodBody, sumopodConfig, sumopodExpiresAt, sumopodMethods, sumopodPaymentDetail, sumopodReady, sumopodTokenValid, sumopodWebhook } from './sumopod.mjs';
 import { fetchSupplierCatalog } from './catalog.mjs';
@@ -7,6 +9,8 @@ import { suggestPrice, voucherDiscount } from '../src/pricing.mjs';
 import { mailReady, orderEmail, sendOrderEmail } from './mail.mjs';
 import { clientIp, createRateLimiter } from './ratelimit.mjs';
 import { detectImageType, refreshCatalogBrandIcons, refreshGameIcons } from './game-icons.mjs';
+import { findBackupCandidates, maxSafeCost, pickBestFailover } from './failover.mjs';
+import { decodeGameFromPath, isPublicSeoPath, parseSameAs, renderSeoHtml } from './seo.mjs';
 
 const idPattern = /^[a-f\d]{8}-[a-f\d]{4}-[1-8][a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
 const guestTokenHash = (raw) => {
@@ -312,22 +316,68 @@ async function claimAndFulfill(pool, fetchImpl, env, orderId) {
 
 export async function processDueAutoRetries(pool, fetchImpl, env = process.env) {
   if (!ready(env)) return 0;
-  const { rows } = await pool.query(`SELECT id FROM orders
+  const { rows } = await pool.query(`SELECT id, product_id, digi_sku, price FROM orders
     WHERE status = 'fulfillment_failed' AND paid_at IS NOT NULL AND refunded_at IS NULL
       AND digi_next_retry_at IS NOT NULL AND digi_next_retry_at <= now()
       AND COALESCE(digi_retry_count, 0) < $1
     ORDER BY digi_next_retry_at ASC LIMIT 10`, [AUTO_RETRY_MAX]);
+  let activeSupplier = null;
+  const provider = paymentProvider(env);
   let count = 0;
-  for (const { id } of rows) {
-    const claim = await pool.query(`UPDATE orders
-      SET status = 'fulfillment_pending', digi_retry_count = COALESCE(digi_retry_count, 0) + 1,
-          digiflazz_claimed_at = now(), digi_next_retry_at = NULL, fulfillment_note = NULL, updated_at = now()
-      WHERE id = $1 AND status = 'fulfillment_failed' AND paid_at IS NOT NULL AND refunded_at IS NULL
-        AND digi_next_retry_at IS NOT NULL AND digi_next_retry_at <= now()
-        AND COALESCE(digi_retry_count, 0) < $2
-      RETURNING id, digi_sku, customer_no, price, digi_retry_count,
-        (SELECT price FROM supplier_products WHERE sku = orders.digi_sku) AS cost`, [id, AUTO_RETRY_MAX]);
+  for (const row of rows) {
+    const id = row.id;
+    let nextSku = null;
+    let switchedNote = '';
+    if (row.product_id) {
+      try {
+        if (activeSupplier === null) {
+          const { rows: supRows } = await pool.query(`SELECT sku AS id, name, game, category, price FROM supplier_products WHERE ${supplierRowWhere}`);
+          activeSupplier = supRows;
+        }
+        if (activeSupplier.length > 0) {
+          let prodRow = null;
+          try {
+            const { rows: pr } = await pool.query('SELECT id, name, game, price, digi_sku, price_mode, failover_max_cost FROM products WHERE id = $1 LIMIT 1', [row.product_id]);
+            prodRow = pr[0] || null;
+          } catch (err) {
+            if (err?.code === '42703') {
+              const { rows: pr } = await pool.query('SELECT id, name, game, price, digi_sku, price_mode FROM products WHERE id = $1 LIMIT 1', [row.product_id]);
+              prodRow = pr[0] || null;
+            }
+          }
+          if (prodRow) {
+            const picked = pickBestFailover(
+              { ...prodRow, digi_sku: row.digi_sku, price_mode: 'manual', price: Number(row.price) || prodRow.price },
+              activeSupplier,
+              { excludeSkus: new Set([row.digi_sku]), provider, effectivePrice: Number(row.price) || prodRow.price }
+            );
+            if (picked.candidate) {
+              nextSku = picked.candidate.sku;
+              switchedNote = `Auto-retry pesanan ${id} dialihkan ke SKU cadangan ${picked.candidate.sku} (modal Rp ${new Intl.NumberFormat('id-ID').format(picked.candidate.price)})`;
+            }
+          }
+        }
+      } catch {}
+    }
+    const claim = nextSku
+      ? await pool.query(`UPDATE orders
+          SET status = 'fulfillment_pending', digi_sku = $3, digi_retry_count = COALESCE(digi_retry_count, 0) + 1,
+              digiflazz_claimed_at = now(), digi_next_retry_at = NULL, fulfillment_note = NULL, updated_at = now()
+          WHERE id = $1 AND status = 'fulfillment_failed' AND paid_at IS NOT NULL AND refunded_at IS NULL
+            AND digi_next_retry_at IS NOT NULL AND digi_next_retry_at <= now()
+            AND COALESCE(digi_retry_count, 0) < $2
+          RETURNING id, digi_sku, customer_no, price, digi_retry_count,
+            (SELECT price FROM supplier_products WHERE sku = orders.digi_sku) AS cost`, [id, AUTO_RETRY_MAX, nextSku])
+      : await pool.query(`UPDATE orders
+          SET status = 'fulfillment_pending', digi_retry_count = COALESCE(digi_retry_count, 0) + 1,
+              digiflazz_claimed_at = now(), digi_next_retry_at = NULL, fulfillment_note = NULL, updated_at = now()
+          WHERE id = $1 AND status = 'fulfillment_failed' AND paid_at IS NOT NULL AND refunded_at IS NULL
+            AND digi_next_retry_at IS NOT NULL AND digi_next_retry_at <= now()
+            AND COALESCE(digi_retry_count, 0) < $2
+          RETURNING id, digi_sku, customer_no, price, digi_retry_count,
+            (SELECT price FROM supplier_products WHERE sku = orders.digi_sku) AS cost`, [id, AUTO_RETRY_MAX]);
     if (!claim.rows[0]) continue;
+    if (switchedNote) sendTelegramAlert(fetchImpl, env, switchedNote);
     await submitDigi(pool, fetchImpl, env, claim.rows[0]);
     count += 1;
   }
@@ -524,19 +574,88 @@ async function saveSupplierCatalog(pool, fetchImpl, env) {
   return { items, syncedAt };
 }
 
+async function reconcileCatalogFailovers(pool, activeItems, provider, fetchImpl, env) {
+  let enabledRows = [];
+  try {
+    const res = await pool.query('SELECT id, name, game, price, digi_sku, price_mode, original_price, promo_ends_at, failover_max_cost FROM products WHERE enabled = true');
+    enabledRows = res.rows || [];
+  } catch (err) {
+    if (err?.code === '42703') {
+      try {
+        const res = await pool.query('SELECT id, name, game, price, digi_sku, price_mode, original_price, promo_ends_at FROM products WHERE enabled = true');
+        enabledRows = res.rows || [];
+      } catch {
+        return { switched: [], recovered: [] };
+      }
+    } else {
+      return { switched: [], recovered: [] };
+    }
+  }
+  if (!enabledRows.length) return { switched: [], recovered: [] };
+
+  const activeBySku = new Map(activeItems.map((item) => [item.id, item]));
+  const enabledIds = new Set(enabledRows.map((row) => row.id));
+  const switched = [];
+  const recovered = [];
+
+  for (const row of enabledRows) {
+    const currentSku = row.digi_sku || row.id;
+    const effectivePrice = effectiveProductPricing(row).price;
+    const currentItem = activeBySku.get(currentSku);
+    const primaryItem = activeBySku.get(row.id);
+
+    if (currentSku !== row.id && primaryItem) {
+      const limit = maxSafeCost(row, { provider, prevCost: currentItem?.price ?? null, effectivePrice });
+      if (primaryItem.price <= limit) {
+        await pool.query('UPDATE products SET digi_sku = $2 WHERE id = $1', [row.id, row.id]);
+        recovered.push({ id: row.id, name: row.name, game: row.game, from: currentSku, to: row.id, cost: primaryItem.price });
+        continue;
+      }
+    }
+
+    if (!currentItem) {
+      const { candidate } = pickBestFailover(row, activeItems, {
+        excludeSkus: new Set([currentSku]),
+        enabledIds,
+        provider,
+        effectivePrice,
+      });
+      if (candidate) {
+        await pool.query('UPDATE products SET digi_sku = $2 WHERE id = $1', [row.id, candidate.sku]);
+        switched.push({ id: row.id, name: row.name, game: row.game, from: currentSku, to: candidate.sku, cost: candidate.price });
+      }
+    }
+  }
+
+  if (switched.length > 0) {
+    const preview = switched.slice(0, 5).map((s) => `${s.game ? `${s.game} - ` : ''}${s.name} (${s.from} -> ${s.to}, modal Rp ${new Intl.NumberFormat('id-ID').format(s.cost)})`).join(', ');
+    const extra = switched.length > 5 ? ` (+${switched.length - 5} lainnya)` : '';
+    sendTelegramAlert(fetchImpl, env, `Auto-failover: ${switched.length} produk dialihkan ke SKU cadangan aktif: ${preview}${extra}`);
+  }
+  if (recovered.length > 0) {
+    const preview = recovered.slice(0, 5).map((r) => `${r.game ? `${r.game} - ` : ''}${r.name} (kembali ke ${r.to})`).join(', ');
+    const extra = recovered.length > 5 ? ` (+${recovered.length - 5} lainnya)` : '';
+    sendTelegramAlert(fetchImpl, env, `SKU utama pulih: ${recovered.length} produk kembali ke SKU utama: ${preview}${extra}`);
+  }
+  return { switched, recovered };
+}
+
 export async function syncCatalogAndNotify(pool, fetchImpl, env) {
   if (!env.DIGIFLAZZ_USERNAME || !env.DIGIFLAZZ_API_KEY) return null;
-  const { rows: beforeActive } = await pool.query(`SELECT p.id, p.name, p.game FROM products p JOIN supplier_products s ON s.sku = p.id WHERE p.enabled = true`);
+  const { rows: beforeActive } = await pool.query(`SELECT p.id, p.name, p.game, p.digi_sku FROM products p JOIN supplier_products s ON s.sku = p.digi_sku WHERE p.enabled = true`);
   const { items, syncedAt } = await saveSupplierCatalog(pool, fetchImpl, env);
+  const failover = await reconcileCatalogFailovers(pool, items, paymentProvider(env), fetchImpl, env);
   const repriced = await repriceAutoProducts(pool, paymentProvider(env));
   const activeIds = new Set(items.map((item) => item.id));
-  const gone = beforeActive.filter((item) => !activeIds.has(item.id));
+  const switchedIds = new Set(failover.switched.map((s) => s.id));
+  const recoveredIds = new Set(failover.recovered.map((r) => r.id));
+  const gone = beforeActive.filter((item) => !switchedIds.has(item.id) && !recoveredIds.has(item.id) && !activeIds.has(item.digi_sku || item.id));
   if (gone.length > 0) {
     const preview = gone.slice(0, 5).map((item) => `${item.game ? `${item.game} - ` : ''}${item.name || item.id}`).join(', ');
     const extra = gone.length > 5 ? ` (+${gone.length - 5} lainnya)` : '';
     sendTelegramAlert(fetchImpl, env, `${gone.length} produk aktif sedang gangguan/kosong di Digiflazz dan otomatis disembunyikan: ${preview}${extra}`);
   }
-  return { items, syncedAt, repriced, gone };
+  return { items, syncedAt, repriced, gone, failover };
 }
 
 async function supplierList(env, fetchImpl) {
@@ -693,7 +812,25 @@ function storeBaseUrl(env) {
   return 'http://localhost:5173';
 }
 
-export function createHandler({ pool, fetchImpl = fetch, env = process.env, checkReportWaitMs = 15000 }) {
+let cachedIndexTemplate = { file: '', mtimeMs: 0, html: '' };
+
+async function loadIndexTemplate() {
+  const candidates = [resolve(process.cwd(), 'dist/index.html'), resolve(process.cwd(), 'index.html')];
+  for (const file of candidates) {
+    try {
+      const info = await stat(file);
+      if (cachedIndexTemplate.file === file && cachedIndexTemplate.mtimeMs === info.mtimeMs && cachedIndexTemplate.html) {
+        return cachedIndexTemplate.html;
+      }
+      const html = await readFile(file, 'utf8');
+      cachedIndexTemplate = { file, mtimeMs: info.mtimeMs, html };
+      return html;
+    } catch {}
+  }
+  return null;
+}
+
+export function createHandler({ pool, fetchImpl = fetch, env = process.env, checkReportWaitMs = 15000, indexHtml = null }) {
   const storeUrl = storeBaseUrl(env);
   const checkWaiters = new Map();
   const addCheckWaiter = (id, listener) => {
@@ -750,6 +887,41 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         const xml = `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${pages.map((page) => `<url><loc>${escapeHtml(storeUrl + page)}</loc></url>`).join('')}</urlset>`;
         return sendXml(res, 200, xml);
       }
+      if ((req.method === 'GET' || req.method === 'HEAD') && isPublicSeoPath(path)) {
+        const template = indexHtml || await loadIndexTemplate();
+        if (!template) return send(res, 404, { error: 'Halaman tidak ditemukan.' });
+        const gameRaw = decodeGameFromPath(path);
+        let game = gameRaw;
+        let products = [];
+        if (gameRaw) {
+          try {
+            const { rows } = await pool.query(
+              `SELECT p.name, p.price, p.game FROM products p
+               JOIN supplier_products s ON s.sku = p.digi_sku AND s.synced_at = (SELECT max(synced_at) FROM supplier_products)
+               WHERE p.enabled = true AND lower(p.game) = lower($1)
+               ORDER BY p.price ASC LIMIT 30`,
+              [gameRaw]
+            );
+            products = rows;
+            if (rows[0]?.game) game = rows[0].game;
+          } catch {}
+        }
+        const html = renderSeoHtml(template, {
+          path,
+          storeUrl,
+          game,
+          products,
+          sameAs: parseSameAs(env.SOCIAL_SAME_AS),
+        });
+        const buf = Buffer.from(html, 'utf8');
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': buf.length,
+          'cache-control': 'no-cache',
+          'x-content-type-options': 'nosniff',
+        });
+        return res.end(req.method === 'HEAD' ? undefined : buf);
+      }
       // ponytail: titik kesehatan untuk pemantauan uptime, memastikan API dan basis data benar-benar hidup.
       if ((req.method === 'GET' || req.method === 'HEAD') && path === '/api/health') {
         try {
@@ -787,7 +959,7 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         }
         const { rows } = await pool.query(`SELECT p.id, p.name, p.game, p.price, p.original_price AS "originalPrice", p.promo_ends_at, p.allow_voucher AS "allowVoucher", p.once_per_account AS "oncePerAccount", p.new_buyers_only AS "newBuyersOnly", p.customer_format AS "format", p.gangguan, s.category, s.price AS admin_cost,
           EXISTS(SELECT 1 FROM admin_users a WHERE a.user_id = $1) AS admin FROM products p
-          JOIN supplier_products s ON s.sku = p.id AND s.synced_at = (SELECT max(synced_at) FROM supplier_products)
+          JOIN supplier_products s ON s.sku = p.digi_sku AND s.synced_at = (SELECT max(synced_at) FROM supplier_products)
           WHERE p.enabled = true AND s.category <> '' ORDER BY p.game, p.id`, [ownerId]);
         const userView = new URL(req.url, 'http://localhost').searchParams.get('harga') === 'user';
         const brandLogos = await loadBrandLogoMap(pool);
@@ -907,12 +1079,21 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         const { rows: catalogRows } = await pool.query(`SELECT sku, name, game, category, variant, price, synced_at FROM supplier_products WHERE ${supplierRowWhere}`);
         const catalog = catalogRows.map(row => ({ id: row.sku, name: row.name, game: row.game, category: row.category, variant: row.variant, price: Number(row.price) }));
         const syncedAt = catalogRows.length ? new Date(Math.max(...catalogRows.map(row => new Date(row.synced_at).getTime()))) : null;
-        const { rows } = await pool.query('SELECT id, name, game, price, enabled, price_mode, original_price, promo_ends_at, allow_voucher, once_per_account, new_buyers_only FROM products');
+        let rows;
+        try {
+          ({ rows } = await pool.query('SELECT id, name, game, price, enabled, price_mode, original_price, promo_ends_at, allow_voucher, once_per_account, new_buyers_only, digi_sku, failover_max_cost FROM products'));
+        } catch (err) {
+          if (err?.code === '42703') {
+            ({ rows } = await pool.query('SELECT id, name, game, price, enabled, price_mode, original_price, promo_ends_at, allow_voucher, once_per_account, new_buyers_only, digi_sku FROM products'));
+          } else throw err;
+        }
         const saved = new Map(rows.map(row => [row.id, row]));
+        const enabledIds = new Set(rows.filter(r => r.enabled).map(r => r.id));
         const q = (new URL(req.url, 'http://localhost').searchParams.get('q') || '').trim().toLowerCase();
         const match = (name, game, sku) => !q || name.toLowerCase().includes(q) || game.toLowerCase().includes(q) || sku.toLowerCase().includes(q);
         const products = catalog.filter(item => match(item.name, item.game, item.id)).map(item => {
           const row = saved.get(item.id);
+          const backups = findBackupCandidates({ id: item.id, digi_sku: row?.digi_sku || item.id, name: item.name, game: item.game, category: item.category }, catalog, { enabledIds });
           return {
             sku: item.id, name: item.name, game: item.game, category: item.category, variant: item.variant, cost: item.price,
             supported: Boolean(formatFor(item.game, item.category)),
@@ -922,6 +1103,9 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
             ...(row?.allow_voucher === false ? { allowVoucher: false } : {}),
             ...(row?.once_per_account === true ? { oncePerAccount: true } : {}),
             ...(row?.new_buyers_only === true ? { newBuyersOnly: true } : {}),
+            ...(row?.failover_max_cost != null ? { failoverMaxCost: row.failover_max_cost } : {}),
+            ...(row?.digi_sku && row.digi_sku !== item.id ? { activeDigiSku: row.digi_sku } : {}),
+            ...(backups.length > 0 ? { backupCount: backups.length } : {}),
             enabled: row?.enabled ?? false,
             priceMode: row?.price_mode === 'manual' ? 'manual' : 'auto',
           };
@@ -932,8 +1116,16 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
       if (req.method === 'POST' && path === '/api/admin/supplier-products/sync') {
         await authenticatedAdmin(req, pool, fetchImpl, env);
         const { items, syncedAt } = await saveSupplierCatalog(pool, fetchImpl, env);
+        const failover = await reconcileCatalogFailovers(pool, items, paymentProvider(env), fetchImpl, env);
         const repriced = await repriceAutoProducts(pool, paymentProvider(env));
-        return send(res, 200, { synced: items.length, catalogFetchedAt: syncedAt.toISOString(), autoPriced: repriced.length, priceChanges: repriced.slice(0, 5) });
+        return send(res, 200, {
+          synced: items.length,
+          catalogFetchedAt: syncedAt.toISOString(),
+          autoPriced: repriced.length,
+          priceChanges: repriced.slice(0, 5),
+          ...(failover.switched.length ? { failoverSwitched: failover.switched.length } : {}),
+          ...(failover.recovered.length ? { failoverRecovered: failover.recovered.length } : {}),
+        });
       }
       if (req.method === 'POST' && path === '/api/admin/products/reprice') {
         await authenticatedAdmin(req, pool, fetchImpl, env);
@@ -1001,12 +1193,14 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         if (!/^[A-Za-z0-9_-]{1,64}$/.test(sku)) throw error(404, 'Produk tidak ditemukan.');
         let body;
         try { body = await readJson(req); } catch (err) { throw err.status ? err : error(400, err.message); }
-        const { price, enabled, priceMode, originalPrice, promoEndsAt, allowVoucher, oncePerAccount, newBuyersOnly } = body ?? {};
+        const { price, enabled, priceMode, originalPrice, promoEndsAt, allowVoucher, oncePerAccount, newBuyersOnly, failoverMaxCost } = body ?? {};
         if (!Number.isSafeInteger(price) || price < 1 || price > 100000000) throw error(400, 'Harga jual tidak valid.');
         if (typeof enabled !== 'boolean') throw error(400, 'Status produk tidak valid.');
         if (priceMode != null && priceMode !== 'auto' && priceMode !== 'manual') throw error(400, 'Mode harga tidak valid.');
         const origPrice = originalPrice == null || originalPrice === '' ? null : Number(originalPrice);
         if (origPrice != null && (!Number.isSafeInteger(origPrice) || origPrice < 1 || origPrice > 100000000)) throw error(400, 'Harga coret tidak valid.');
+        const maxFailoverCost = failoverMaxCost == null || failoverMaxCost === '' ? null : Number(failoverMaxCost);
+        if (maxFailoverCost != null && (!Number.isSafeInteger(maxFailoverCost) || maxFailoverCost < 1 || maxFailoverCost > 100000000)) throw error(400, 'Batas modal failover tidak valid.');
         const promoEnds = promoEndsAt == null || promoEndsAt === '' ? null : new Date(promoEndsAt);
         if (promoEnds != null && Number.isNaN(promoEnds.getTime())) throw error(400, 'Waktu berakhir promo tidak valid.');
         const promoEndsIso = promoEnds ? promoEnds.toISOString() : null;
@@ -1019,16 +1213,27 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         const item = supplierRows[0];
         if (!item && enabled) throw error(409, 'SKU tidak ada di katalog supplier aktif.');
         if (item && enabled && !formatFor(item.game, item.category)) throw error(422, 'Format tujuan produk ini belum didukung checkout.');
-        const { rows } = item
-          ? await pool.query(`INSERT INTO products (id, name, game, price, digi_sku, customer_format, enabled, price_mode, original_price, promo_ends_at, allow_voucher, once_per_account, new_buyers_only) VALUES ($1, $2, $3, $4, $1, $6, $5, $7, $8, $9, $10, $11, $12)
-            ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, game = EXCLUDED.game, price = EXCLUDED.price, digi_sku = EXCLUDED.digi_sku, enabled = EXCLUDED.enabled, price_mode = EXCLUDED.price_mode, original_price = EXCLUDED.original_price, promo_ends_at = EXCLUDED.promo_ends_at, allow_voucher = EXCLUDED.allow_voucher, once_per_account = EXCLUDED.once_per_account, new_buyers_only = EXCLUDED.new_buyers_only
-            RETURNING id, name, game, price, original_price, promo_ends_at, allow_voucher, once_per_account, new_buyers_only, enabled, price_mode, gangguan`, [sku, item.name, item.game, price, enabled, formatFor(item.game, item.category), mode, origPrice, promoEndsIso, voucherAllowed, onceLimit, newBuyersLimit])
-          : await pool.query('UPDATE products SET price = $2, enabled = false, price_mode = $3, original_price = $4, promo_ends_at = $5, allow_voucher = $6, once_per_account = $7, new_buyers_only = $8 WHERE id = $1 RETURNING id, name, game, price, original_price, promo_ends_at, allow_voucher, once_per_account, new_buyers_only, enabled, price_mode, gangguan', [sku, price, mode, origPrice, promoEndsIso, voucherAllowed, onceLimit, newBuyersLimit]);
+        let rows;
+        try {
+          ({ rows } = item
+            ? await pool.query(`INSERT INTO products (id, name, game, price, digi_sku, customer_format, enabled, price_mode, original_price, promo_ends_at, allow_voucher, once_per_account, new_buyers_only, failover_max_cost) VALUES ($1, $2, $3, $4, $1, $6, $5, $7, $8, $9, $10, $11, $12, $13)
+              ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, game = EXCLUDED.game, price = EXCLUDED.price, digi_sku = EXCLUDED.digi_sku, enabled = EXCLUDED.enabled, price_mode = EXCLUDED.price_mode, original_price = EXCLUDED.original_price, promo_ends_at = EXCLUDED.promo_ends_at, allow_voucher = EXCLUDED.allow_voucher, once_per_account = EXCLUDED.once_per_account, new_buyers_only = EXCLUDED.new_buyers_only, failover_max_cost = EXCLUDED.failover_max_cost
+              RETURNING id, name, game, price, original_price, promo_ends_at, allow_voucher, once_per_account, new_buyers_only, failover_max_cost, enabled, price_mode, gangguan`, [sku, item.name, item.game, price, enabled, formatFor(item.game, item.category), mode, origPrice, promoEndsIso, voucherAllowed, onceLimit, newBuyersLimit, maxFailoverCost])
+            : await pool.query('UPDATE products SET price = $2, enabled = false, price_mode = $3, original_price = $4, promo_ends_at = $5, allow_voucher = $6, once_per_account = $7, new_buyers_only = $8, failover_max_cost = $9 WHERE id = $1 RETURNING id, name, game, price, original_price, promo_ends_at, allow_voucher, once_per_account, new_buyers_only, failover_max_cost, enabled, price_mode, gangguan', [sku, price, mode, origPrice, promoEndsIso, voucherAllowed, onceLimit, newBuyersLimit, maxFailoverCost]));
+        } catch (err) {
+          if (err?.code === '42703') {
+            ({ rows } = item
+              ? await pool.query(`INSERT INTO products (id, name, game, price, digi_sku, customer_format, enabled, price_mode, original_price, promo_ends_at, allow_voucher, once_per_account, new_buyers_only) VALUES ($1, $2, $3, $4, $1, $6, $5, $7, $8, $9, $10, $11, $12)
+                ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, game = EXCLUDED.game, price = EXCLUDED.price, digi_sku = EXCLUDED.digi_sku, enabled = EXCLUDED.enabled, price_mode = EXCLUDED.price_mode, original_price = EXCLUDED.original_price, promo_ends_at = EXCLUDED.promo_ends_at, allow_voucher = EXCLUDED.allow_voucher, once_per_account = EXCLUDED.once_per_account, new_buyers_only = EXCLUDED.new_buyers_only
+                RETURNING id, name, game, price, original_price, promo_ends_at, allow_voucher, once_per_account, new_buyers_only, enabled, price_mode, gangguan`, [sku, item.name, item.game, price, enabled, formatFor(item.game, item.category), mode, origPrice, promoEndsIso, voucherAllowed, onceLimit, newBuyersLimit])
+              : await pool.query('UPDATE products SET price = $2, enabled = false, price_mode = $3, original_price = $4, promo_ends_at = $5, allow_voucher = $6, once_per_account = $7, new_buyers_only = $8 WHERE id = $1 RETURNING id, name, game, price, original_price, promo_ends_at, allow_voucher, once_per_account, new_buyers_only, enabled, price_mode, gangguan', [sku, price, mode, origPrice, promoEndsIso, voucherAllowed, onceLimit, newBuyersLimit]));
+          } else throw err;
+        }
         if (!rows[0]) throw error(404, 'Produk tidak ditemukan.');
         return send(res, 200, { product: {
           sku: rows[0].id, name: rows[0].name, game: rows[0].game, category: item?.category ?? null, variant: item?.variant ?? null, cost: item?.price ?? null,
           supported: Boolean(formatFor(item ? item.game : rows[0].game, item?.category ?? null)),
-          missing: !item, price: rows[0].price, ...(rows[0].original_price != null ? { originalPrice: rows[0].original_price } : {}), ...(rows[0].promo_ends_at ? { promoEndsAt: new Date(rows[0].promo_ends_at).toISOString() } : {}), ...(rows[0].allow_voucher === false ? { allowVoucher: false } : {}), ...(rows[0].once_per_account === true ? { oncePerAccount: true } : {}), ...(rows[0].new_buyers_only === true ? { newBuyersOnly: true } : {}), enabled: rows[0].enabled, priceMode: rows[0].price_mode === 'manual' ? 'manual' : 'auto', ...(rows[0].gangguan === true ? { gangguan: true } : {}),
+          missing: !item, price: rows[0].price, ...(rows[0].original_price != null ? { originalPrice: rows[0].original_price } : {}), ...(rows[0].promo_ends_at ? { promoEndsAt: new Date(rows[0].promo_ends_at).toISOString() } : {}), ...(rows[0].allow_voucher === false ? { allowVoucher: false } : {}), ...(rows[0].once_per_account === true ? { oncePerAccount: true } : {}), ...(rows[0].new_buyers_only === true ? { newBuyersOnly: true } : {}), ...(rows[0].failover_max_cost != null ? { failoverMaxCost: rows[0].failover_max_cost } : {}), enabled: rows[0].enabled, priceMode: rows[0].price_mode === 'manual' ? 'manual' : 'auto', ...(rows[0].gangguan === true ? { gangguan: true } : {}),
         } });
       }
       if (path === '/api/admin/vouchers' || path.startsWith('/api/admin/vouchers/')) {
@@ -1091,8 +1296,8 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         const code = String(body?.code || '').trim().toUpperCase();
         if (!/^[A-Z0-9_-]{3,24}$/.test(code)) throw error(400, 'Kode voucher tidak valid.');
         const { rows } = await pool.query(`SELECT id, name, price, gangguan, game, allow_voucher, original_price, promo_ends_at,
-          (SELECT s.category FROM supplier_products s WHERE s.sku = products.id AND s.synced_at = (SELECT max(synced_at) FROM supplier_products) LIMIT 1) AS category,
-          (SELECT s.price FROM supplier_products s WHERE s.sku = products.id AND s.synced_at = (SELECT max(synced_at) FROM supplier_products) LIMIT 1) AS admin_cost,
+          (SELECT s.category FROM supplier_products s WHERE s.sku = products.digi_sku AND s.synced_at = (SELECT max(synced_at) FROM supplier_products) LIMIT 1) AS category,
+          (SELECT s.price FROM supplier_products s WHERE s.sku = products.digi_sku AND s.synced_at = (SELECT max(synced_at) FROM supplier_products) LIMIT 1) AS admin_cost,
           EXISTS(SELECT 1 FROM admin_users a WHERE a.user_id = $2) AS admin
           FROM products WHERE id = $1 AND enabled = true`, [body?.productId, ownerId]);
         if (!rows[0]) throw error(404, 'Produk tidak tersedia.');
@@ -1120,8 +1325,8 @@ export function createHandler({ pool, fetchImpl = fetch, env = process.env, chec
         }
         if (!checkoutReady(env)) throw error(503, 'Checkout belum siap.');
         const { rows } = await pool.query(`SELECT id, name, price, digi_sku, customer_format, gangguan, game, allow_voucher, once_per_account, new_buyers_only, original_price, promo_ends_at,
-          (SELECT s.category FROM supplier_products s WHERE s.sku = products.id AND s.synced_at = (SELECT max(synced_at) FROM supplier_products) LIMIT 1) AS category,
-          (SELECT s.price FROM supplier_products s WHERE s.sku = products.id AND s.synced_at = (SELECT max(synced_at) FROM supplier_products) LIMIT 1) AS admin_cost,
+          (SELECT s.category FROM supplier_products s WHERE s.sku = products.digi_sku AND s.synced_at = (SELECT max(synced_at) FROM supplier_products) LIMIT 1) AS category,
+          (SELECT s.price FROM supplier_products s WHERE s.sku = products.digi_sku AND s.synced_at = (SELECT max(synced_at) FROM supplier_products) LIMIT 1) AS admin_cost,
           EXISTS(SELECT 1 FROM admin_users a WHERE a.user_id = $2) AS admin
           FROM products WHERE id = $1 AND enabled = true`, [input.productId, ownerId]);
         const product = rows[0];

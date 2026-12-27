@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS products (
   allow_voucher boolean NOT NULL DEFAULT true,
   once_per_account boolean NOT NULL DEFAULT false,
   new_buyers_only boolean NOT NULL DEFAULT false,
-  promo_ends_at timestamptz
+  promo_ends_at timestamptz,
+  failover_max_cost integer CHECK (failover_max_cost IS NULL OR failover_max_cost BETWEEN 1 AND 100000000)
 );
 CREATE INDEX IF NOT EXISTS products_enabled_idx ON products (game, id) WHERE enabled;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS original_price integer CHECK (original_price IS NULL OR original_price BETWEEN 1 AND 100000000);
@@ -51,6 +52,7 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS allow_voucher boolean NOT NULL DEF
 ALTER TABLE products ADD COLUMN IF NOT EXISTS once_per_account boolean NOT NULL DEFAULT false;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS new_buyers_only boolean NOT NULL DEFAULT false;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS promo_ends_at timestamptz;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS failover_max_cost integer CHECK (failover_max_cost IS NULL OR failover_max_cost BETWEEN 1 AND 100000000);
 
 -- Cermin katalog supplier. Diisi server lewat POST /api/admin/supplier-products/sync (pull price-list Digiflazz),
 -- dibaca panel admin dari DB supaya tidak memanggil Digiflazz tiap kali dibuka (limitasi rc 83).

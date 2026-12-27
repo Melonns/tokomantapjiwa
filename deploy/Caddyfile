@@ -88,6 +88,15 @@ melonbyte.biz.id {
 		reverse_proxy 127.0.0.1:3001
 	}
 
+	# Halaman publik SEO: server menyuntikkan judul, deskripsi, canonical, dan schema per halaman sebelum JS dimuat.
+	@seo path / /katalog /syarat /privasi /kontak /game/*
+	handle @seo {
+		reverse_proxy 127.0.0.1:3001 {
+			header_up X-Forwarded-For {client_ip}
+			header_up -Cf-Connecting-Ip
+		}
+	}
+
 	# Situs statis. Rute aplikasi memakai URL path, jadi semua alamat dilayani index.html.
 	handle {
 		root * /srv/melonbyte/dist

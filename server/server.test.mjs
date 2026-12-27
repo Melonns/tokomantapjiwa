@@ -2130,7 +2130,7 @@ test('syncCatalogAndNotify menyembunyikan produk gangguan dan mengirim alert Tel
   ];
   const pool = {
     async query(sql) {
-      if (sql.startsWith('SELECT p.id, p.name, p.game FROM products')) return { rows: beforeActive };
+      if (sql.startsWith('SELECT p.id, p.name, p.game')) return { rows: beforeActive };
       if (sql.startsWith('INSERT INTO supplier_products')) return { rows: [] };
       if (sql.startsWith('DELETE FROM supplier_products')) return { rows: [] };
       if (sql.startsWith('SELECT p.id, p.price, s.category')) return { rows: [] };
@@ -2612,7 +2612,7 @@ test('processDueAutoRetries mengklaim atomik dengan ref_id baru dan mengirim not
   let telegramText = '';
   const pool = {
     async query(sql, params) {
-      if (sql.includes('SELECT id FROM orders')) return { rows: [{ id }] };
+      if (sql.includes('FROM orders') && sql.includes('ORDER BY digi_next_retry_at ASC')) return { rows: [{ id }] };
       if (sql.includes('digi_retry_count = COALESCE(digi_retry_count, 0) + 1')) {
         return { rows: [{ id, digi_sku: 'wdp1', customer_no: '123456', price: 27900, digi_retry_count: 3, cost: 27277 }] };
       }
@@ -2907,4 +2907,106 @@ test('admin dapat mengunggah, membaca publik, dan menghapus logo merek lintas ka
     server.closeAllConnections?.();
     await new Promise(resolve => server.close(resolve));
   }
+});
+
+test('syncCatalogAndNotify otomatis mengalihkan SKU mati ke SKU cadangan aman lalu memulihkan ke SKU utama saat hidup kembali', async () => {
+  const telegramCalls = [];
+  let activeDigiSku = 'mlwdp';
+  let primaryAlive = false;
+  const pool = {
+    async query(sql, params) {
+      if (sql.startsWith('SELECT p.id, p.name, p.game')) {
+        return { rows: [{ id: 'mlwdp', name: 'Weekly Diamond Pass', game: 'MOBILE LEGENDS', digi_sku: activeDigiSku }] };
+      }
+      if (sql.startsWith('INSERT INTO supplier_products') || sql.startsWith('DELETE FROM supplier_products')) return { rows: [] };
+      if (sql.includes('FROM products WHERE enabled = true')) {
+        return { rows: [{ id: 'mlwdp', name: 'Weekly Diamond Pass', game: 'MOBILE LEGENDS', price: 30000, digi_sku: activeDigiSku, price_mode: 'manual', original_price: null, promo_ends_at: null, failover_max_cost: null }] };
+      }
+      if (sql.startsWith('UPDATE products SET digi_sku = $2')) {
+        activeDigiSku = params[1];
+        return { rows: [] };
+      }
+      if (sql.startsWith('SELECT p.id, p.price, s.category')) return { rows: [] };
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const fetchImpl = async (url, options) => {
+    if (url.includes('api.digiflazz.com/v1/price-list')) {
+      return {
+        ok: true,
+        json: async () => ({
+          data: [
+            { buyer_sku_code: 'mlwdp', product_name: 'Weekly Diamond Pass', brand: 'MOBILE LEGENDS', category: 'Games', type: 'Umum', price: 28000, buyer_product_status: true, seller_product_status: primaryAlive, unlimited_stock: true, stock: 0 },
+            { buyer_sku_code: 'mlwdp-b1', product_name: 'Weekly Diamond Pass (Backup)', brand: 'MOBILE LEGENDS', category: 'Games', type: 'Umum', price: 29000, buyer_product_status: true, seller_product_status: true, unlimited_stock: true, stock: 0 },
+          ],
+        }),
+      };
+    }
+    if (url.includes('api.telegram.org')) {
+      telegramCalls.push(JSON.parse(options.body).text);
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    throw Error('unexpected fetch: ' + url);
+  };
+  const testEnv = { DIGIFLAZZ_USERNAME: 'u', DIGIFLAZZ_API_KEY: 'k', TELEGRAM_BOT_TOKEN: 'bot-tok', TELEGRAM_CHAT_ID: '12345' };
+
+  const first = await syncCatalogAndNotify(pool, fetchImpl, testEnv);
+  assert.equal(activeDigiSku, 'mlwdp-b1');
+  assert.equal(first.failover.switched.length, 1);
+  assert.equal(first.gone.length, 0);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(telegramCalls.some((t) => /Auto-failover.*mlwdp -> mlwdp-b1/.test(t)));
+
+  primaryAlive = true;
+  const second = await syncCatalogAndNotify(pool, fetchImpl, testEnv);
+  assert.equal(activeDigiSku, 'mlwdp');
+  assert.equal(second.failover.recovered.length, 1);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(telegramCalls.some((t) => /SKU utama pulih.*mlwdp/.test(t)));
+});
+
+test('processDueAutoRetries otomatis mengalihkan retry gagal ke SKU cadangan aman dan menolak cadangan yang rugi', async () => {
+  const id = '165293dd-696f-4ca8-bd5d-02da2c27f808';
+  let backupCost = 28500;
+  let sentSku = null;
+  const pool = {
+    async query(sql, params) {
+      if (sql.includes('digi_retry_count = COALESCE(digi_retry_count, 0) + 1')) {
+        const chosenSku = params.length >= 3 ? params[2] : 'mlwdp';
+        return { rows: [{ id, digi_sku: chosenSku, customer_no: '123456', price: 29500, digi_retry_count: 1, cost: backupCost }] };
+      }
+      if (sql.includes('FROM orders') && sql.includes('ORDER BY digi_next_retry_at ASC')) {
+        return { rows: [{ id, product_id: 'mlwdp', digi_sku: 'mlwdp', price: 29500 }] };
+      }
+      if (sql.includes('FROM supplier_products WHERE')) {
+        return { rows: [{ id: 'mlwdp-b1', name: 'Weekly Diamond Pass', game: 'MOBILE LEGENDS', category: 'Games', price: backupCost }] };
+      }
+      if (sql.includes('FROM products WHERE id = $1')) {
+        return { rows: [{ id: 'mlwdp', name: 'Weekly Diamond Pass', game: 'MOBILE LEGENDS', price: 29500, digi_sku: 'mlwdp', price_mode: 'manual', failover_max_cost: null }] };
+      }
+      if (sql.includes('UPDATE orders SET status = $2')) {
+        return { rows: [{ id, status: 'fulfilled', productName: 'WDP', price: 29500, sn: 'SN-OK' }] };
+      }
+      if (sql.includes('SELECT id, owner_id, product_name')) return { rows: [] };
+      throw Error('unexpected SQL: ' + sql);
+    },
+  };
+  const fetchImpl = async (url, opts) => {
+    if (url === 'https://api.digiflazz.com/v1/transaction') {
+      const body = JSON.parse(opts.body);
+      sentSku = body.buyer_sku_code;
+      return { ok: true, status: 200, json: async () => ({ data: { ref_id: `${id}-r1`, buyer_sku_code: sentSku, customer_no: '123456', status: 'Sukses', rc: '00', sn: 'SN-OK' } }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  // Modal cadangan 28500 aman untuk harga jual 29500 -> dialihkan ke mlwdp-b1
+  await processDueAutoRetries(pool, fetchImpl, env);
+  assert.equal(sentSku, 'mlwdp-b1');
+
+  // Modal cadangan 29500 melebihi batas impas QRIS (29293) -> ditolak, tetap retry SKU lama
+  backupCost = 29500;
+  sentSku = null;
+  await processDueAutoRetries(pool, fetchImpl, env);
+  assert.equal(sentSku, 'mlwdp');
 });
